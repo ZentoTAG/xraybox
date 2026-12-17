@@ -358,6 +358,8 @@ tui_settings() {
             "Разрешить LAN" \
             "TUN: имя / MTU / gateway" \
             "Домены напрямую" \
+            "Прокси для подписок" \
+            "Автообновление подписок (ч)" \
             "Назад")"; then
             return 0
         fi
@@ -427,6 +429,25 @@ tui_settings() {
                 local arr
                 arr="$(jq -cn --arg s "$val" '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length>0))')"
                 state_update '.settings.direct_domains = $a' --argjson a "$arr" && changed=true
+                ;;
+            "Прокси для подписок")
+                old="$(setting_get sub_proxy)"; [[ -n "$old" ]] || old=auto
+                val="$( tui_menu "Режим загрузки подписок (сейчас $old)" \
+                    "auto — напрямую, через свой Xray, затем временный Xray" \
+                    "direct — только напрямую" \
+                    "own — только через запущенный Xray" \
+                    "tmp — только через временный Xray" \
+                    "env — через переменные окружения" )" || continue
+                val="${val%% *}"
+                case "$val" in auto|direct|own|tmp|env) ;; *) continue ;; esac
+                state_update '.settings.sub_proxy = $v' --arg v "$val" && changed=true
+                ;;
+            "Автообновление подписок (ч)")
+                old="$(setting_get update_interval)"; [[ -n "$old" ]] || old=0
+                val="$(gum input --header "Интервал автообновления подписок, часов (0 — выкл)" --value "$old" --width 12)" || continue
+                val="$(trim "$val")"
+                is_uint "$val" && (( val <= 8760 )) || { ui_err "Нужно целое 0..8760"; tui_pause; continue; }
+                state_update '.settings.update_interval = $v' --argjson v "$val" && changed=true
                 ;;
             "Назад") return 0 ;;
         esac
@@ -503,6 +524,7 @@ tui_main() {
     require_runtime
     TUI_ACTIVE=1
     trap 'tui_cleanup' INT TERM
+    subscriptions_auto_update_bg
     while true; do
         tui_clear
         tui_header

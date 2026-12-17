@@ -27,6 +27,7 @@ validate_config_file() {
     if (( rc != 0 )) && [[ "$(setting_get tun)" == "true" ]] && ! is_root \
         && grep -qiE 'operation not permitted|permission denied|failed to create (virtual )?tun|TUNSETIFF|/dev/net/tun' <<<"$out"; then
         tmp="$(mktemp "$DATA_DIR/.config-test.XXXXXX.json")" || return 1
+        tmp_register "$tmp"
         if ! jq 'del(.inbounds[] | select(.tag == "tun-in"))' "$file" >"$tmp"; then
             rm -f "$tmp"
             err "Не удалось подготовить конфиг без TUN для проверки"
@@ -102,6 +103,7 @@ generate_config() {
 
     local tmpdir out_ndjson out_json cfg_tmp taglist
     tmpdir="$(mktemp -d "$DATA_DIR/.gen.XXXXXX")" || { err "Не удалось создать temp"; return 1; }
+    tmp_register "$tmpdir"
     out_ndjson="$tmpdir/outbounds.ndjson"
     out_json="$tmpdir/outbounds.json"
     cfg_tmp="$tmpdir/config.json"

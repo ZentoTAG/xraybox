@@ -29,6 +29,7 @@ live_add_outbound() {
         iface="$(default_iface || true)"
     fi
     tmp="$(mktemp "$DATA_DIR/.ado.XXXXXX.json")" || return 1
+    tmp_register "$tmp"
     if ! build_outbound "$srv" "$iface" >"$tmp"; then
         rm -f "$tmp"
         return 1
@@ -39,6 +40,7 @@ live_add_outbound() {
         out="$(timeout 8 "$XRAY_BIN" api ado -s "127.0.0.1:$port" "$tmp.wrap" 2>&1)" || rc=$?
     fi
     rm -f "$tmp" "$tmp.wrap"
+    tmp_unregister "$tmp"
     if (( rc != 0 )); then
         warn "Не удалось добавить outbound на лету: ${out:-ошибка API}"
         return 1
@@ -247,10 +249,14 @@ subscription_update_one() {
     fi
     decoded="$(decode_subscription "$raw")"; rc=$?
     if (( rc == 2 )); then
-        state_update '.subscriptions |= map(if .id == $id then .last_error = "Clash YAML unsupported" else . end)' --arg id "$id" || true
-        err "Подписка $name — Clash YAML; поддержан только список vless:// или base64."
-        return 1
-    elif (( rc != 0 )); then
+        if decoded="$(clash_to_uris "$raw")"; then
+            rc=0
+        else
+            state_update '.subscriptions |= map(if .id == $id then .last_error = "Clash YAML parse failed" else . end)' --arg id "$id" || true
+            return 1
+        fi
+    fi
+    if (( rc != 0 )); then
         state_update '.subscriptions |= map(if .id == $id then .last_error = "no vless URIs" else . end)' --arg id "$id" || true
         err "В подписке $name нет ключей vless://."
         return 1
@@ -395,10 +401,22 @@ rename_server() {
 }
 
 use_server() {
-    local selector="$1" srv id prev_id="" switched=false
+    local selector="$1" force="${2:-}" srv id prev_id="" switched=false
     srv="$(resolve_server_or_die "$selector")" || return 1
     id="$(jq -r '.id' <<<"$srv")"
     prev_id="$(active_id)"
+    if [[ "$force" != "--force" && "$force" != "-f" ]]; then
+        local host port name ms
+        host="$(jq -r '.host' <<<"$srv")"
+        port="$(jq -r '.port' <<<"$srv")"
+        name="$(jq -r '.name' <<<"$srv")"
+        ms="$(probe_tcp_ms "$host" "$port" 2>/dev/null)"
+        [[ -n "$ms" ]] || ms=0
+        if [[ ! "$ms" =~ ^[1-9][0-9]*$ ]]; then
+            err "Сервер «$name» недоступен (TCP $host:$port). Пропуск: $APP use --force $selector"
+            return 1
+        fi
+    fi
     if is_running; then
         # Switch the live process first: if the API/outbound is broken, the
         # saved active server must stay untouched.
@@ -411,6 +429,9 @@ use_server() {
             api_set_balancer "$prev_id" quiet >/dev/null 2>&1 || true
         fi
         return 1
+    fi
+    if [[ "$switched" == true ]]; then
+        state_update '.settings.last_good_server = $id' --arg id "$id" >/dev/null 2>&1 || true
     fi
     [[ "$switched" == true ]] || info "Активным выбран: $(jq -r '.name' <<<"$srv") (Xray не запущен)"
     return 0
@@ -602,6 +623,7 @@ ping_all_servers() {
 
     local tmpdir
     tmpdir="$(mktemp -d "$DATA_DIR/.ping.XXXXXX")" || return 1
+    tmp_register "$tmpdir"
 
     [[ "$quiet" == "quiet" ]] || info "Проверяю TCP-пинг: $n сервер(ов) параллельно…"
 

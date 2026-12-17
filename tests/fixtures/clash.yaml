@@ -1,0 +1,31 @@
+proxies:
+  - name: "Clash Reality"
+    type: vless
+    server: r.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    network: tcp
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.example.org
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: abcd
+  - name: "Clash WS"
+    type: vless
+    server: w.example.com
+    port: 8443
+    uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+    network: ws
+    tls: true
+    servername: w.example.com
+    ws-opts:
+      path: /ws
+      headers:
+        Host: cdn.example.com
+  - name: "Some Trojan"
+    type: trojan
+    server: t.example.com
+    port: 443
+    password: secret

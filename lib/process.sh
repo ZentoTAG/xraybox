@@ -245,7 +245,116 @@ start_xray() {
         '{pid:$pid,started_at:$started,config:$config,tun:$tun,owner:$owner}' \
         >"$PROC_FILE" 2>/dev/null || true
     chmod 600 "$PROC_FILE" 2>/dev/null || true
+    state_update '.settings.last_good_server = $id' --arg id "$active" >/dev/null 2>&1 || true
     ok "Xray запущен (PID $pid), mixed-прокси 127.0.0.1:$mixed, API 127.0.0.1:$api"
+    subscriptions_auto_update_bg
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Short-lived Xray for subscription downloads while the main client is stopped
+# ---------------------------------------------------------------------------
+
+XB_TMP_PID=""
+XB_TMP_PORT=""
+XB_TMP_CFG=""
+XB_TMP_ERROR=""
+
+_free_port() {
+    if have python3; then
+        python3 -c 'import socket
+s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null && return 0
+    fi
+    local p
+    for p in $(seq 20000 25000); do
+        port_open 127.0.0.1 "$p" || { printf '%s' "$p"; return 0; }
+    done
+    return 1
+}
+
+tmp_xray_start() {
+    # Starts a minimal Xray with the last known-good server for sub downloads.
+    XB_TMP_PID=""; XB_TMP_PORT=""; XB_TMP_CFG=""; XB_TMP_ERROR=""
+    is_running && { XB_TMP_ERROR="Xray уже запущен"; return 1; }
+    resolve_xray 2>/dev/null || { XB_TMP_ERROR="xray не найден"; return 1; }
+
+    local sid="" srv="" iface=""
+    sid="$(setting_get last_good_server)"
+    if [[ -n "$sid" ]]; then
+        srv="$(server_by_id "$sid")"
+    fi
+    if [[ -z "$srv" ]]; then
+        sid="$(active_id)"
+        [[ -n "$sid" ]] && srv="$(server_by_id "$sid")"
+    fi
+    if [[ -z "$srv" ]]; then
+        srv="$(jq -c '.servers[0] // empty' "$STATE_FILE")"
+        sid="$(jq -r '.id // empty' <<<"$srv")"
+    fi
+    [[ -n "$srv" ]] || { XB_TMP_ERROR="нет серверов"; return 1; }
+
+    local port outbound
+    port="$(_free_port)" || { XB_TMP_ERROR="не удалось найти свободный порт"; return 1; }
+    outbound="$(build_outbound "$srv" "$iface")" || { XB_TMP_ERROR="не удалось собрать outbound"; return 1; }
+
+    XB_TMP_CFG="$(mktemp "$DATA_DIR/.tmp-xray.XXXXXX.json")" || { XB_TMP_ERROR="mktemp failed"; return 1; }
+    tmp_register "$XB_TMP_CFG"
+    if ! jq -n --argjson port "$port" --argjson ob "$outbound" '{
+            log: {loglevel: "error"},
+            inbounds: [{
+                tag: "tmp-mixed", listen: "127.0.0.1", port: $port,
+                protocol: "mixed", settings: {auth: "noauth", udp: true}
+            }],
+            outbounds: [$ob]
+        }' >"$XB_TMP_CFG"; then
+        XB_TMP_ERROR="jq failed"; tmp_xray_stop; return 1
+    fi
+
+    nohup "$XRAY_BIN" run -c "$XB_TMP_CFG" >/dev/null 2>&1 </dev/null &
+    XB_TMP_PID=$!
+    XB_TMP_PORT="$port"
+    if ! wait_port 127.0.0.1 "$port" 8; then
+        XB_TMP_ERROR="временный Xray не поднял порт $port"
+        tmp_xray_stop
+        return 1
+    fi
+    return 0
+}
+
+tmp_xray_stop() {
+    if [[ -n "${XB_TMP_PID:-}" ]] && kill -0 "$XB_TMP_PID" 2>/dev/null; then
+        kill "$XB_TMP_PID" 2>/dev/null || true
+        local i
+        for ((i = 0; i < 30; i++)); do
+            kill -0 "$XB_TMP_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -0 "$XB_TMP_PID" 2>/dev/null && kill -9 "$XB_TMP_PID" 2>/dev/null || true
+        wait "$XB_TMP_PID" 2>/dev/null || true
+    fi
+    XB_TMP_PID=""
+    XB_TMP_PORT=""
+    if [[ -n "${XB_TMP_CFG:-}" && -f "$XB_TMP_CFG" ]]; then
+        rm -f "$XB_TMP_CFG"
+        tmp_unregister "$XB_TMP_CFG"
+        XB_TMP_CFG=""
+    fi
+}
+
+subscriptions_auto_update_bg() {
+    # Runs a detached `sub update all` when update_interval (hours) has elapsed.
+    local interval due=false
+    interval="$(setting_get update_interval)"; [[ "$interval" =~ ^[0-9]+$ ]] || interval=0
+    (( interval > 0 )) || return 0
+    jq -e '.subscriptions | length > 0' "$STATE_FILE" >/dev/null 2>&1 || return 0
+    due="$(jq -r --argjson interval "$interval" --argjson now "$(date +%s)" '
+        [.subscriptions[] | select(($now - (.updated_at // 0)) >= ($interval * 3600))] | length
+    ' "$STATE_FILE" 2>/dev/null)"
+    [[ "$due" =~ ^[0-9]+$ ]] && (( due > 0 )) || return 0
+    info "Автообновление подписок в фоне (интервал ${interval}ч)…"
+    XRAYBOX_HOME="$DATA_DIR" nohup "$ROOT_DIR/xraybox" sub update all \
+        >>"$LOG_DIR/sub-update.log" 2>&1 </dev/null &
+    disown 2>/dev/null || true
     return 0
 }
 
@@ -370,6 +479,8 @@ api_status() {
 }
 
 doctor() {
+    local check_subs=false
+    [[ "${1:-}" == "--subs" ]] && check_subs=true
     init_data
     local failures=0 warnings=0
     msg "${C_BOLD}$APP $VERSION — диагностика${C_RESET}"
@@ -426,6 +537,50 @@ doctor() {
         fi
     fi
 
+    local subs sub_err sub_proxy interval last_good stale
+    subs="$(jq -r '.subscriptions | length' "$STATE_FILE" 2>/dev/null || echo 0)"
+    sub_err="$(jq -r '[.subscriptions[] | select((.last_error // "") != "")] | length' "$STATE_FILE" 2>/dev/null || echo 0)"
+    sub_proxy="$(setting_get sub_proxy)"; [[ -n "$sub_proxy" ]] || sub_proxy=auto
+    interval="$(setting_get update_interval)"; [[ -n "$interval" ]] || interval=0
+    if (( subs > 0 )); then
+        if (( sub_err > 0 )); then
+            warn "Подписки: $subs, с ошибками: $sub_err (sub_proxy=$sub_proxy, автообновление: $interval ч)"
+            warnings=$((warnings + 1))
+        else
+            ok "Подписки: $subs (sub_proxy=$sub_proxy, автообновление: $interval ч)"
+        fi
+    else
+        info "Подписок нет"
+    fi
+    last_good="$(setting_get last_good_server)"
+    if [[ -n "$last_good" ]] && jq -e --arg id "$last_good" '.servers[] | select(.id == $id)' "$STATE_FILE" >/dev/null 2>&1; then
+        ok "Последний рабочий сервер: $(jq -r --arg id "$last_good" '.servers[] | select(.id == $id) | .name' "$STATE_FILE")"
+    else
+        info "Последний рабочий сервер не записан"
+    fi
+    stale="$(find "$DATA_DIR" -maxdepth 1 \
+        \( -name '.ping.*' -o -name '.curl.*' -o -name '.fetch.*' -o -name '.gen.*' \
+           -o -name '.tmp-xray.*' -o -name '.ado.*' -o -name '.config-test.*' -o -name '.tun-doctor.*' \) \
+        2>/dev/null | wc -l)"
+    if (( stale > 0 )); then
+        warn "Временных файлов/каталогов в data/: $stale (старше суток чистятся при запуске)"
+        warnings=$((warnings + 1))
+    else
+        ok "Временные файлы: чисто"
+    fi
+    if [[ "$check_subs" == true ]]; then
+        local url sname
+        while IFS=$'\t' read -r sname url; do
+            [[ -n "$url" ]] || continue
+            if fetch_url "$url" >/dev/null 2>&1; then
+                ok "Подписка «$sname»: скачивается (sub_proxy=$sub_proxy)"
+            else
+                err "Подписка «$sname»: не скачивается (sub_proxy=$sub_proxy)"
+                failures=$((failures + 1))
+            fi
+        done < <(jq -r '.subscriptions[] | [(.name // .id), .url] | @tsv' "$STATE_FILE")
+    fi
+
     if [[ -n "$xray" && -x "$xray" ]]; then
         if generate_config quiet >/dev/null 2>&1; then
             ok "Генерация и проверка config.json"
@@ -456,6 +611,7 @@ doctor() {
     # EPERM after successful parsing; that is enough to prove support.
     local tunfile tunout tunrc
     tunfile="$(mktemp "$DATA_DIR/.tun-doctor.XXXXXX.json")"
+    tmp_register "$tunfile"
     cat >"$tunfile" <<'JSON'
 {"log":{"loglevel":"none"},"inbounds":[{"tag":"t","protocol":"tun","settings":{"name":"xraybox-probe0","mtu":1500}}],"outbounds":[{"protocol":"freedom"}]}
 JSON

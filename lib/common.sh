@@ -284,7 +284,10 @@ init_data() {
                 tun_name: "xraybox0",
                 tun_mtu: 1500,
                 tun_gateway: "172.19.0.1/30",
-                tun_metric: 1
+                tun_metric: 1,
+                sub_proxy: "auto",
+                update_interval: 0,
+                last_good_server: ""
             }
         }' >"$tmp" || { rm -f "$tmp"; die "jq failed"; }
         chmod 600 "$tmp"
@@ -295,6 +298,59 @@ init_data() {
         "$STATE_FILE" >/dev/null 2>&1; then
         die "Повреждён state.json: $STATE_FILE"
     fi
+    # Backfill settings added in newer versions without touching user values.
+    # Written directly (not via state_update) to avoid recursing into init_data.
+    if ! jq -e '.settings | has("sub_proxy") and has("update_interval") and has("last_good_server")' \
+        "$STATE_FILE" >/dev/null 2>&1; then
+        local btmp
+        btmp="$(mktemp "$DATA_DIR/.state.XXXXXX")" || return 0
+        if jq '
+            .settings.sub_proxy = (.settings.sub_proxy // "auto") |
+            .settings.update_interval = (.settings.update_interval // 0) |
+            .settings.last_good_server = (.settings.last_good_server // "")
+        ' "$STATE_FILE" >"$btmp" 2>/dev/null; then
+            chmod 600 "$btmp"
+            mv -f "$btmp" "$STATE_FILE" 2>/dev/null || rm -f "$btmp"
+        else
+            rm -f "$btmp"
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Temporary path bookkeeping
+# ---------------------------------------------------------------------------
+
+XB_TMP_PATHS=()
+
+tmp_register() { XB_TMP_PATHS+=("$1"); }
+
+tmp_unregister() {
+    local p keep=() i
+    for i in "${!XB_TMP_PATHS[@]}"; do
+        [[ "${XB_TMP_PATHS[$i]}" == "$1" ]] || keep+=("${XB_TMP_PATHS[$i]}")
+    done
+    XB_TMP_PATHS=("${keep[@]}")
+}
+
+cleanup_tmp() {
+    local p
+    for p in "${XB_TMP_PATHS[@]:-}"; do
+        [[ -n "$p" ]] && rm -rf -- "$p" 2>/dev/null || true
+    done
+    XB_TMP_PATHS=()
+    if declare -F tmp_xray_stop >/dev/null 2>&1; then
+        tmp_xray_stop 2>/dev/null || true
+    fi
+}
+
+cleanup_stale_tmp() {
+    [[ -d "$DATA_DIR" ]] || return 0
+    find "$DATA_DIR" -maxdepth 1 \
+        \( -name '.ping.*' -o -name '.curl.*' -o -name '.fetch.*' -o -name '.gen.*' \
+           -o -name '.ado.*' -o -name '.config-test.*' -o -name '.tun-doctor.*' \
+           -o -name '.tmp-xray.*' -o -name '.state-init.*' -o -name '.state.*' \) \
+        -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -495,21 +551,97 @@ list_servers() {
 # Network / subscriptions
 # ---------------------------------------------------------------------------
 
+FETCH_DETAIL=""
+
+_curl_fetch() {
+    # _curl_fetch <url> <outfile> [extra curl args...]
+    local url="$1" out="$2"
+    shift 2
+    local errfile code rc
+    errfile="$(mktemp "$DATA_DIR/.curl.XXXXXX")" || { FETCH_DETAIL="mktemp failed"; return 1; }
+    tmp_register "$errfile"
+    code="$(curl -fsSL --compressed --connect-timeout 8 --max-time "${XRAYBOX_SUB_TIMEOUT:-20}" \
+        --max-filesize 5242880 --user-agent "$APP/$VERSION" \
+        -o "$out" -w '%{http_code}' "$@" "$url" 2>"$errfile")"
+    rc=$?
+    if (( rc != 0 )); then
+        FETCH_DETAIL="curl rc=$rc: $(tr '\n' ' ' <"$errfile" | cut -c1-200)"
+        rm -f "$errfile"; tmp_unregister "$errfile"
+        return 1
+    fi
+    FETCH_DETAIL=""
+    rm -f "$errfile"; tmp_unregister "$errfile"
+    return 0
+}
+
+# Downloads a subscription without depending on the caller's environment.
+# Modes (settings.sub_proxy): auto | direct | own | tmp | env
+#   direct — plain connection, proxy env vars ignored (--noproxy '*')
+#   own    — through the running xraybox mixed inbound
+#   tmp    — through a short-lived Xray process with the last working server
+#   env    — whatever proxy variables the environment provides (opt-in)
+# auto tries direct -> own -> tmp and never touches env proxies.
 fetch_url() {
-    local url="$1" out
-    local errfile
-    errfile="$(mktemp "$DATA_DIR/.curl.XXXXXX")" || { err "Не удалось создать временный файл"; return 1; }
-    if out="$(curl -fsSL --compressed --connect-timeout 8 --max-time 20 --retry 1 --retry-delay 1 --retry-max-time 25 \
-        --user-agent "$APP/$VERSION" --max-filesize 5242880 \
-        "$url" 2>"$errfile")"; then
-        rm -f "$errfile"
-        printf '%s' "$out"
+    local url="$1" mode tmp_out
+    mode="$(setting_get sub_proxy 2>/dev/null)"
+    [[ -n "$mode" ]] || mode=auto
+    local -a attempts
+    case "$mode" in
+        direct) attempts=(direct) ;;
+        own) attempts=(own) ;;
+        tmp) attempts=(tmp) ;;
+        env) attempts=(env) ;;
+        *) attempts=(direct own tmp) ;;
+    esac
+
+    tmp_out="$(mktemp "$DATA_DIR/.fetch.XXXXXX")" || { err "Не удалось создать временный файл"; return 1; }
+    tmp_register "$tmp_out"
+
+    local -a details=()
+    local a ok=false mp
+    for a in "${attempts[@]}"; do
+        case "$a" in
+            direct)
+                if _curl_fetch "$url" "$tmp_out" --noproxy '*'; then ok=true
+                else details+=("direct: $FETCH_DETAIL"); fi
+                ;;
+            own)
+                if is_running; then
+                    mp="$(setting_get mixed_port)"; [[ -n "$mp" ]] || mp=12080
+                    if _curl_fetch "$url" "$tmp_out" --proxy "socks5h://127.0.0.1:$mp"; then ok=true
+                    else details+=("own:$mp: $FETCH_DETAIL"); fi
+                else
+                    details+=("own: Xray не запущен")
+                fi
+                ;;
+            tmp)
+                if is_running; then
+                    details+=("tmp: Xray уже запущен")
+                elif tmp_xray_start; then
+                    if _curl_fetch "$url" "$tmp_out" --proxy "socks5h://127.0.0.1:$XB_TMP_PORT"; then ok=true
+                    else details+=("tmp:$XB_TMP_PORT: $FETCH_DETAIL"); fi
+                    tmp_xray_stop
+                else
+                    details+=("tmp: ${XB_TMP_ERROR:-не удалось временно запустить Xray}")
+                fi
+                ;;
+            env)
+                if _curl_fetch "$url" "$tmp_out"; then ok=true
+                else details+=("env: $FETCH_DETAIL"); fi
+                ;;
+        esac
+        [[ "$ok" == true ]] && break
+    done
+
+    if [[ "$ok" == true ]]; then
+        cat "$tmp_out"
+        rm -f "$tmp_out"; tmp_unregister "$tmp_out"
         return 0
     fi
-    local detail
-    detail="$(tr '\n' ' ' <"$errfile" | cut -c1-300)"
-    rm -f "$errfile"
-    err "Не удалось скачать подписку $(mask_url "$url"): ${detail:-таймаут или пустой ответ}"
+    rm -f "$tmp_out"; tmp_unregister "$tmp_out"
+    err "Не удалось скачать подписку $(mask_url "$url")"
+    local d
+    for d in "${details[@]}"; do printf '  • %s\n' "$d" >&2; done
     return 1
 }
 
@@ -533,6 +665,99 @@ decode_subscription() {
         return 2
     fi
     return 1
+}
+
+clash_to_uris() {
+    # Converts Clash YAML (raw or base64) to vless:// URIs. Returns 1 on error.
+    # Prints converted URIs to stdout; warnings about unsupported types go to stderr.
+    local raw="$1" decoded="$1" src
+    src="$raw"
+    if ! grep -qiE '^[[:space:]]*proxies:' <<<"$raw"; then
+        decoded="$(b64_decode "$raw")"
+        if [[ -n "$decoded" ]] && grep -qiE '^[[:space:]]*proxies:' <<<"$decoded"; then
+            src="$decoded"
+        fi
+    fi
+    if ! have python3; then
+        err "Clash YAML: нужен python3 (с модулем yaml) для разбора подписки"
+        return 1
+    fi
+    local out rc
+    out="$(python3 -c '
+import sys, urllib.parse
+try:
+    import yaml
+except Exception:
+    sys.stderr.write("no-pyyaml\n"); sys.exit(3)
+raw = sys.stdin.read()
+try:
+    doc = yaml.safe_load(raw)
+except Exception as e:
+    sys.stderr.write("yaml: %s\n" % e); sys.exit(4)
+proxies = doc.get("proxies") if isinstance(doc, dict) else None
+if not isinstance(proxies, list):
+    sys.stderr.write("no proxies list\n"); sys.exit(5)
+skipped = 0
+for p in proxies:
+    if not isinstance(p, dict): continue
+    typ = str(p.get("type", "")).lower()
+    if typ != "vless":
+        skipped += 1; continue
+    try:
+        q = {}
+        net = str(p.get("network", "tcp") or "tcp").lower()
+        if net == "raw": net = "tcp"
+        q["type"] = net
+        reality = p.get("reality-opts") if isinstance(p.get("reality-opts"), dict) else {}
+        tls = bool(p.get("tls")) or bool(reality)
+        if reality:
+            q["security"] = "reality"
+            if reality.get("public-key"): q["pbk"] = str(reality["public-key"])
+            if reality.get("short-id") is not None: q["sid"] = str(reality["short-id"])
+        elif tls:
+            q["security"] = "tls"
+        else:
+            q["security"] = "none"
+        if p.get("servername"): q["sni"] = str(p["servername"])
+        elif p.get("sni"): q["sni"] = str(p["sni"])
+        if p.get("client-fingerprint"): q["fp"] = str(p["client-fingerprint"])
+        if p.get("flow"): q["flow"] = str(p["flow"])
+        alpn = p.get("alpn")
+        if isinstance(alpn, list) and alpn: q["alpn"] = ",".join(map(str, alpn))
+        ws = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+        if net in ("ws", "httpupgrade") and ws:
+            if ws.get("path"): q["path"] = str(ws["path"])
+            h = ws.get("headers")
+            if isinstance(h, dict):
+                host = h.get("Host") or h.get("host")
+                if host: q["host"] = str(host)
+        grpc = p.get("grpc-opts") if isinstance(p.get("grpc-opts"), dict) else {}
+        if net == "grpc" and grpc:
+            if grpc.get("grpc-service-name"): q["serviceName"] = str(grpc["grpc-service-name"])
+        xh = p.get("xhttp-opts") if isinstance(p.get("xhttp-opts"), dict) else {}
+        if net == "xhttp" and xh:
+            if xh.get("path"): q["path"] = str(xh["path"])
+            if xh.get("mode"): q["mode"] = str(xh["mode"])
+        if net == "xhttp" and not q.get("mode"): q["mode"] = "auto"
+        query = urllib.parse.urlencode(q, quote_via=urllib.parse.quote)
+        name = urllib.parse.quote(str(p.get("name", "")), safe="")
+        print("vless://%s@%s:%s?%s#%s" % (p.get("uuid", ""), p.get("server", ""), p.get("port", 443), query, name))
+    except Exception as e:
+        sys.stderr.write("proxy: %s\n" % e); skipped += 1
+if skipped:
+    sys.stderr.write("skipped %d non-vless/invalid proxies\n" % skipped)
+' <<<"$src" 2>/tmp/xraybox-clash-err.$$)"; rc=$?
+    local werr=""
+    [[ -f "/tmp/xraybox-clash-err.$$" ]] && werr="$(tr '\n' ' ' <"/tmp/xraybox-clash-err.$$" | cut -c1-300)"
+    rm -f "/tmp/xraybox-clash-err.$$"
+    if (( rc != 0 )); then
+        err "Не удалось разобрать Clash YAML${werr:+: $werr}"
+        return 1
+    fi
+    [[ -n "$werr" ]] && warn "Clash YAML: $werr"
+    [[ -n "$out" ]] || { err "В Clash YAML не найдено VLESS-прокси"; return 1; }
+    printf '%s\n' "$out"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
