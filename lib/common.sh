@@ -171,6 +171,18 @@ visible_len() {
     s="$(strip_ansi "$1")"
     n="$(printf '%s' "$s" | wc -L 2>/dev/null | tr -d ' ')"
     [[ "$n" =~ ^[0-9]+$ ]] || n=${#s}
+    # glibc wcwidth counts text-presentation emoji + VS16 (e.g. ♾️) as 1,
+    # while terminals draw them 2 cells wide.
+    if [[ "$s" == *$'\uFE0F'* ]]; then
+        local i len ch w
+        len=${#s}
+        for ((i = 0; i < len - 1; i++)); do
+            [[ "${s:i+1:1}" == $'\uFE0F' ]] || continue
+            ch="${s:i:1}"
+            w="$(printf '%s' "$ch" | wc -L 2>/dev/null | tr -d ' ')"
+            [[ "$w" == "1" ]] && n=$((n + 1))
+        done
+    fi
     printf '%s' "$n"
 }
 
@@ -182,11 +194,19 @@ ui_repeat() {
 }
 
 ui_pad_right() {
-    local s="$1" width="$2" len pad
+    local s="$1" width="$2" ch="${3:- }" len pad
     len="$(visible_len "$s")"
     pad=$(( width - len ))
     (( pad < 0 )) && pad=0
-    printf '%s%*s' "$s" "$pad" ''
+    printf '%s%s' "$s" "$(ui_repeat "$pad" "$ch")"
+}
+
+ui_pad_left() {
+    local s="$1" width="$2" ch="${3:- }" len pad
+    len="$(visible_len "$s")"
+    pad=$(( width - len ))
+    (( pad < 0 )) && pad=0
+    printf '%s%s' "$(ui_repeat "$pad" "$ch")" "$s"
 }
 
 ui_trunc() {
@@ -685,10 +705,15 @@ server_label() {
         ping_str="${ping_ms} ms"
     fi
 
-    local prefix=""
+    local prefix="" namew="${4:-36}" padch=$'\u00a0'
     [[ -n "$idx" ]] && prefix="$(printf '%2s. ' "$idx")"
-    printf '%s[%s] %-34s %9s  %-16s  %s:%s' \
-        "$prefix" "$mark" "$name" "$ping_str" "[$transport/$security]" "$host" "$port"
+    # Pad by display width: printf counts bytes, and Cyrillic/flags/emoji
+    # made the ping column drift from row to row.
+    # Use NBSP for padding: gum filter rewrites runs of >=16 ASCII spaces
+    # into tabs/cursor moves, which breaks the column in the terminal.
+    printf '%s[%s] %s %s  %-16s  %s:%s' \
+        "$prefix" "$mark" "$(ui_pad_right "$(ui_trunc "$name" "$namew")" "$namew" "$padch")" \
+        "$(ui_pad_left "$ping_str" 9 "$padch")" "[$transport/$security]" "$host" "$port"
 }
 
 servers_sorted() {
