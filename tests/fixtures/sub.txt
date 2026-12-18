@@ -1,2 +1,0 @@
-vless://11111111-2222-3333-4444-555555555555@example.com:443?type=ws&security=tls&sni=example.com&path=%2Fws&host=cdn.example.com#WS%20Example
-vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@reality.example.net:443?type=tcp&security=reality&sni=www.example.org&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&fp=chrome#Reality%20Example
