@@ -370,11 +370,33 @@ tui_rename_server() {
     tui_pause
 }
 
+# gum draws its UI on stderr: never redirect it, or the prompt is invisible.
+# Exit 1 = user cancelled (Esc); anything else = real failure, report it.
+_gum_failed() {
+    local rc="$1" what="$2"
+    (( rc == 1 )) && return 0
+    ui_err "Не удалось открыть «$what» (gum, код $rc). Проверьте терминал и версию gum."
+    tui_pause
+    return 1
+}
+
+_gum_text_width() {
+    local w
+    w="$(ui_width)"
+    (( w - 4 < 20 )) && w=24 || w=$(( w - 4 ))
+    printf '%s' "$w"
+}
+
 tui_add_key() {
-    local text
+    local text rc w
+    w="$(_gum_text_width)"
+    tui_clear
     # gum write submits on Enter; Alt+Enter / Ctrl+J insert a newline.
-    if ! text="$(gum write --header "Вставьте vless:// ключ(и). Enter — сохранить · Alt+Enter — новая строка · Esc — отмена" \
-        --placeholder "vless://…" --height 8 --width 100 2>/dev/null)"; then
+    text="$(gum write --header "Вставьте vless:// ключ(и). Enter — сохранить · Alt+Enter — новая строка · Esc — отмена" \
+        --placeholder "vless://…" --height 8 --width "$w")"
+    rc=$?
+    if (( rc != 0 )); then
+        _gum_failed "$rc" "ввод ключа" || true
         return 0
     fi
     [[ -n "$(trim "$text")" ]] || return 0
@@ -383,17 +405,24 @@ tui_add_key() {
 }
 
 tui_import_file() {
-    local how path
+    local how path rc w
     how="$(tui_menu "Импорт ключей" \
         "Проводник — выбрать файл" \
         "Ввести путь к файлу" \
         "Назад")" || return 0
+    tui_clear
     case "$how" in
         "Проводник — выбрать файл")
-            path="$(gum file --file --all --header "Файл с vless:// ключами или base64-подпиской (Esc — отмена)" "$HOME" 2>/dev/null)" || return 0
+            path="$(gum file --file --all --height 15 --header "Файл с vless:// ключами или base64-подпиской (Esc — отмена)" "$HOME")"
+            rc=$?
+            (( rc == 0 )) || { _gum_failed "$rc" "проводник" || true; return 0; }
             ;;
         "Ввести путь к файлу")
-            path="$(gum input --header "Путь к файлу с ключами" --placeholder "~/keys.txt или /path/to/sub.txt" --width 80 2>/dev/null)" || return 0
+            w="$(_gum_text_width)"
+            path="$(gum input --header "Путь к файлу с ключами (Enter — ОК, Esc — отмена)" \
+                --placeholder "~/keys.txt или /path/to/sub.txt" --width "$w")"
+            rc=$?
+            (( rc == 0 )) || { _gum_failed "$rc" "ввод пути" || true; return 0; }
             path="$(trim "$path")"
             [[ "$path" == "~"* ]] && path="${path/#\~/$HOME}"
             ;;
@@ -754,7 +783,7 @@ tui_log() {
         local content
         content="$(show_log 300)"
         if have gum && [[ -t 1 ]]; then
-            printf '%s\n' "$content" | gum pager --height 25 2>/dev/null || true
+            printf '%s\n' "$content" | gum pager --height 25 || true
         else
             printf '%s\n' "$content"
         fi
@@ -772,7 +801,7 @@ tui_config() {
     local content
     content="$(config_redacted)"
     if have gum && [[ -t 1 ]]; then
-        printf '%s\n' "$content" | gum pager --height 25 2>/dev/null || true
+        printf '%s\n' "$content" | gum pager --height 25 || true
     else
         printf '%s\n' "$content" | head -n 100
     fi

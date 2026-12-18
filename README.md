@@ -27,27 +27,29 @@ xraybox делает то же самое, но минимально:
 
 - Linux
 - `bash`, `jq`, `curl`, `base64`, `sha1sum`, `flock`, `timeout`
-- Бинарник Xray в `bin/xray` (кладётся вручную, в git не хранится)
+- Бинарник Xray в `bin/xray` (ставится `./install.sh`, в git не хранится)
 - Опционально: `gum` (для TUI), `python3` с `PyYAML` (для Clash-подписок), `ip`/`ss` (для TUN и диагностики)
 
 ## Быстрый старт
 
 ```bash
-# 1. положить бинарник Xray
-cp /путь/к/xray bin/xray && chmod +x bin/xray
+# 1. установка: Xray v26.11.9 в bin/ (с проверкой SHA-256) и симлинк xraybox в /usr/local/bin
+./install.sh
 
 # 2. добавить ключ или подписку
-./xraybox add 'vless://...'
-./xraybox sub add 'https://provider.example/sub' --name мой
+xraybox add 'vless://...'
+xraybox sub add 'https://provider.example/sub' --name мой
 
 # 3. запустить
-./xraybox start
-./xraybox list
-./xraybox use 3
+xraybox start
+xraybox list
+xraybox use 3
 
 # 4. или открыть TUI
-./xraybox
+xraybox
 ```
+
+Опции установщика: `--no-xray` (не качать ядро), `--no-link` (без симлинка), `--link PATH` (свой путь симлинка), `--uninstall` (удалить симлинк). Версию Xray можно сменить переменной `XRAY_VERSION`.
 
 Прокси после запуска: `127.0.0.1:12080` (mixed HTTP/SOCKS), API: `127.0.0.1:10085`. Порты меняются через `xraybox settings set`.
 

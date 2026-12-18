@@ -2,7 +2,9 @@
 # xraybox — TUI/CLI менеджер Xray с поддержкой VLESS/XHTTP/REALITY.
 set -uo pipefail
 
-SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve symlinks first: install.sh puts a link to this file in PATH, and
+# lib/ lives next to the real file, not next to the link.
+SELF_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/common.sh
 source "$SELF_DIR/lib/common.sh"
 # shellcheck source=lib/uri.sh
