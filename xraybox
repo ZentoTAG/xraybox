@@ -40,7 +40,7 @@ ${C_BOLD}xraybox $VERSION${C_RESET} — менеджер Xray (VLESS / XHTTP / R
     ключи: mixed_port, api_port, log_level, allow_lan, tun, tun_*,
            direct_domains, sub_proxy=auto|direct|own|tmp|env,
            update_interval=<часы, 0=выкл>,
-           theme=catppuccin|tokyo|gruvbox, nerd_fonts=true|false
+           theme=catppuccin|tokyo|gruvbox|noctalia, nerd_fonts=true|false
   $APP ping [all|N|ID|ИМЯ] [--http]  проверить задержку
   $APP fastest              пинг всех и выбрать самый быстрый
   $APP sub add URL [--name NAME]
@@ -348,8 +348,8 @@ cmd_settings() {
             ;;
         theme)
             case "$val" in
-                catppuccin|tokyo|gruvbox) ;;
-                *) die "theme: catppuccin|tokyo|gruvbox" ;;
+                catppuccin|tokyo|gruvbox|noctalia) ;;
+                *) die "theme: catppuccin|tokyo|gruvbox|noctalia" ;;
             esac
             state_update '.settings.theme = $v' --arg v "$val" || die "Не удалось сохранить"
             load_theme "$val"

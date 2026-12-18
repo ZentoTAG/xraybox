@@ -39,15 +39,173 @@ tui_clear() {
     fi
 }
 
+# --- custom menu with cursor-position memory -------------------------------
+# gum choose cannot set an initial cursor position, so menus are drawn
+# ourselves on /dev/tty. Position is persisted per menu signature in
+# $DATA_DIR/menu-pos.tsv so returning from a submenu restores the cursor.
+
+MENU_ITEMS=()
+
+_menu_pos_file() {
+    printf '%s/menu-pos.tsv' "${DATA_DIR:-$HOME/.local/share/xraybox}"
+}
+
+_menu_pos_get() {
+    local f
+    f="$(_menu_pos_file)"
+    [[ -f "$f" ]] || return 0
+    awk -F'\t' -v k="$1" '$1==k {print $2; exit}' "$f"
+}
+
+_menu_pos_set() {
+    local f k="$1" v="$2" tmp
+    f="$(_menu_pos_file)"
+    tmp="$f.tmp.$$"
+    { [[ -f "$f" ]] && awk -F'\t' -v k="$k" '$1!=k' "$f"
+      printf '%s\t%s\n' "$k" "$v"; } >"$tmp" 2>/dev/null && mv "$tmp" "$f"
+    rm -f "$tmp"
+}
+
+tui_menu_paint() {
+    # $1=header $2=start $3=view $4=idx ; items in MENU_ITEMS
+    local header="$1" start="$2" view="$3" idx="$4"
+    local w maxlen i line pad hint=""
+    w="$(ui_width)"
+    maxlen=$(( w - 6 )); (( maxlen < 8 )) && maxlen=8
+    printf '\r\e[K  %s%s%s%s\n' "$C_ACCENT$C_BOLD" "$(ui_trunc "$header" $(( w - 2 )))" "$C_RESET" ""
+    for (( i = start; i < start + view && i < ${#MENU_ITEMS[@]}; i++ )); do
+        line="$(ui_trunc "${MENU_ITEMS[$i]}" "$maxlen")"
+        if (( i == idx )); then
+            pad=$(( w - 4 - $(visible_len "$line") ))
+            (( pad < 0 )) && pad=0
+            printf '\r\e[K\e[7m  %s%s%*s%s\e[0m\n' "$C_ACCENT" "$line" "$pad" "" "$C_RESET"
+        else
+            printf '\r\e[K    %s%s\n' "$line" "$C_RESET"
+        fi
+    done
+    (( start > 0 )) && hint="${hint}↑${start} "
+    (( start + view < ${#MENU_ITEMS[@]} )) && hint="${hint}↓$(( ${#MENU_ITEMS[@]} - start - view )) "
+    printf '\r\e[K  %s%s%s%s\n' "$C_DIM" "$(ui_trunc "${hint}↑/↓ · j/k · Enter — выбрать · Esc/q — отмена" $(( w - 2 )))" "$C_RESET" ""
+    printf '\e[J'
+}
+
+# drain queued input (key autorepeat backlog) so held keys stop after release
+_menu_flush_input() {
+    local _
+    while IFS= read -rsn1 -t 0.01 _; do :; done
+}
+
 tui_menu() {
     local header="$1"; shift
-    gum choose --header "$header" --height 18 --cursor "› " \
-        --cursor.foreground "$THEME_ACCENT" \
-        --header.foreground "$THEME_ACCENT" \
-        --item.foreground "$THEME_TEXT" \
-        --selected.foreground "$THEME_ACCENT" \
-        --selected.background "$THEME_SEL_BG" \
-        "$@"
+    local -a items=("$@")
+    (( ${#items[@]} > 0 )) || return 1
+
+    if [[ ! -t 0 || ! -w /dev/tty ]]; then
+        have gum && gum choose --header "$header" --height 18 --cursor "› " \
+            --cursor.foreground "$C_ACCENT" \
+            --header.foreground "$C_ACCENT" \
+            --item.foreground "$THEME_TEXT" \
+            --selected.foreground "$C_ACCENT" \
+            --selected.background "$THEME_SEL_BG" \
+            "${items[@]}" 2>/dev/null && return 0
+        return 1
+    fi
+
+    local mkey idx
+    mkey="$(printf '%s\n' "$header" "${items[@]}" | sha1sum | cut -c1-16)"
+    idx="$(_menu_pos_get "$mkey")"
+    [[ "$idx" =~ ^[0-9]+$ ]] || idx=0
+    (( idx >= ${#items[@]} )) && idx=0
+
+    MENU_ITEMS=("${items[@]}")
+
+    local rows view start drawn=0 k k2 k3 k4 kc c j cand vis
+    local n=${#items[@]}
+    start=0
+
+    local cols last_sig="" flush
+    while true; do
+        local sz; sz="$(ui_term_size)"
+        rows="${sz%% *}"; cols="${sz##* }"
+        [[ "$rows" =~ ^[0-9]+$ ]] || rows=24
+        [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+        (( rows < 12 )) && rows=12
+        view=$(( rows - 9 ))
+        (( view < 4 )) && view=4
+        (( view > n )) && view=$n
+        if (( idx < start )); then start=$idx; fi
+        if (( idx >= start + view )); then start=$(( idx - view + 1 )); fi
+        if (( start + view > n )); then start=$(( n - view )); (( start < 0 )) && start=0; fi
+
+        local sig="$rows:$cols:$start:$view:$idx"
+        if [[ "$sig" != "$last_sig" || $drawn -eq 0 ]]; then
+            {
+                (( drawn > 0 )) && printf '\e[%dA' "$drawn"
+                tui_menu_paint "$header" "$start" "$view" "$idx"
+            } > /dev/tty
+            vis=$(( n - start )); (( vis > view )) && vis=$view
+            drawn=$(( vis + 2 ))
+            last_sig="$sig"
+        fi
+
+        flush=0
+        IFS= read -rsn1 -d '' k || { _menu_pos_set "$mkey" "$idx"; printf '\e[%dA\r\e[J' "$drawn" > /dev/tty; return 1; }
+        case "$k" in
+            $'\e')
+                IFS= read -rsn1 -t 0.05 k2 || k2=""
+                if [[ "$k2" == "[" || "$k2" == "O" ]]; then
+                    IFS= read -rsn1 -t 0.05 k3 || k3=""
+                    if [[ "$k3" =~ ^[0-9]$ ]]; then
+                        k4="$k3"
+                        while IFS= read -rsn1 -t 0.02 k3 && [[ "$k3" != "~" ]]; do k4+="$k3"; done
+                        k3="$k4~"
+                    fi
+                    case "$k3" in
+                        A|k) (( idx = (idx - 1 + n) % n )); flush=1 ;;
+                        B|j) (( idx = (idx + 1) % n )); flush=1 ;;
+                        H|1~|7~|g) idx=0; flush=1 ;;
+                        F|4~|8~|G) idx=$(( n - 1 )); flush=1 ;;
+                        5~) (( idx = idx - view < 0 ? 0 : idx - view )); flush=1 ;;
+                        6~) (( idx = idx + view >= n ? n - 1 : idx + view )); flush=1 ;;
+                    esac
+                else
+                    # lone Esc or Esc+key -> cancel
+                    _menu_pos_set "$mkey" "$idx"
+                    printf '\e[%dA\r\e[J' "$drawn" > /dev/tty
+                    return 1
+                fi
+                ;;
+            $'\r'|$'\n')
+                _menu_pos_set "$mkey" "$idx"
+                printf '\e[%dA\r\e[J' "$drawn" > /dev/tty
+                printf '%s\n' "${items[$idx]}"
+                return 0
+                ;;
+            q|Q)
+                _menu_pos_set "$mkey" "$idx"
+                printf '\e[%dA\r\e[J' "$drawn" > /dev/tty
+                return 1
+                ;;
+            j|$'\x0e') (( idx = (idx + 1) % n )); flush=1 ;;
+            k|$'\x10') (( idx = (idx - 1 + n) % n )); flush=1 ;;
+            g) idx=0; flush=1 ;;
+            G) idx=$(( n - 1 )); flush=1 ;;
+            *)
+                # type-ahead on printable ASCII: jump to next matching item
+                kc=$(printf '%d' "'$k" 2>/dev/null || echo 0)
+                if (( kc >= 32 && kc <= 126 )); then
+                    c="${k,,}"
+                    for (( j = 1; j <= n; j++ )); do
+                        cand=$(( (idx + j) % n ))
+                        if [[ "${items[$cand]^^}" == "$c"* ]]; then
+                            idx=$cand; flush=1; break
+                        fi
+                    done
+                fi
+                ;;
+        esac
+        (( flush )) && _menu_flush_input
+    done
 }
 
 tui_header() {
@@ -214,7 +372,8 @@ tui_rename_server() {
 
 tui_add_key() {
     local text
-    if ! text="$(gum write --header "Вставьте vless:// ключ(и). Ctrl+D — сохранить, Esc — отмена" \
+    # gum write submits on Enter; Alt+Enter / Ctrl+J insert a newline.
+    if ! text="$(gum write --header "Вставьте vless:// ключ(и). Enter — сохранить · Alt+Enter — новая строка · Esc — отмена" \
         --placeholder "vless://…" --height 8 --width 100 2>/dev/null)"; then
         return 0
     fi
@@ -224,13 +383,56 @@ tui_add_key() {
 }
 
 tui_import_file() {
-    local path
-    if ! path="$(gum file --file --all --header "Файл с vless:// ключами (Esc — отмена)" "$HOME" 2>/dev/null)"; then
+    local how path
+    how="$(tui_menu "Импорт ключей" \
+        "Проводник — выбрать файл" \
+        "Ввести путь к файлу" \
+        "Назад")" || return 0
+    case "$how" in
+        "Проводник — выбрать файл")
+            path="$(gum file --file --all --header "Файл с vless:// ключами или base64-подпиской (Esc — отмена)" "$HOME" 2>/dev/null)" || return 0
+            ;;
+        "Ввести путь к файлу")
+            path="$(gum input --header "Путь к файлу с ключами" --placeholder "~/keys.txt или /path/to/sub.txt" --width 80 2>/dev/null)" || return 0
+            path="$(trim "$path")"
+            [[ "$path" == "~"* ]] && path="${path/#\~/$HOME}"
+            ;;
+        *) return 0 ;;
+    esac
+    [[ -n "$path" ]] || return 0
+    if [[ ! -f "$path" || ! -r "$path" ]]; then
+        ui_err "Файл не найден или недоступен: $path"
+        tui_pause
         return 0
     fi
-    [[ -n "$path" ]] || return 0
+    if [[ ! -s "$path" ]]; then
+        ui_err "Файл пуст: $path"
+        tui_pause
+        return 0
+    fi
     (add_from_file "$path" manual) || true
     tui_pause
+}
+
+tui_live() {
+    local refresh=2 ping_every=5 tick=0 key
+    while [[ "${TUI_ACTIVE:-0}" == 1 ]]; do
+        tui_clear
+        tui_header
+        printf '\n'
+        ui_box_top "Live монитор" "$(ui_width)"
+        ui_box_row "${C_DIM}обновление каждые ${refresh}с · пинг каждые ${ping_every}с · q/Esc — назад${C_RESET}" "$(ui_width)"
+        printf '\n'
+        list_servers
+        ui_box_bottom "$(ui_width)"
+        if (( tick % ping_every == 0 )); then
+            (ping_all_servers tcp quiet) >/dev/null 2>&1 &
+        fi
+        tick=$((tick + 1))
+        # wait refresh seconds; q/Esc/Enter exits back to the menu
+        IFS= read -rsn1 -t "$refresh" key || true
+        case "$key" in q|Q|$'\e'|$'\r'|$'\n') TUI_ACTIVE=0 ;; esac
+    done
 }
 
 tui_server_menu() {
@@ -239,24 +441,28 @@ tui_server_menu() {
         tui_header
         local choice
         if ! choice="$(tui_menu "Серверы" \
+            "Live монитор" \
             "Выбрать / переключить сервер" \
             "Автоматически выбрать самый быстрый" \
             "Проверить пинг всех (TCP)" \
             "Проверить активный сервер через Xray (HTTP)" \
             "Добавить ключ" \
             "Импорт из файла" \
+            "Подписки" \
             "Удалить сервер" \
             "Переименовать сервер" \
             "Назад")"; then
             return 0
         fi
         case "$choice" in
+            "Live монитор") tui_live ;;
             "Выбрать / переключить сервер") tui_pick_server ;;
             "Автоматически выбрать самый быстрый") tui_auto_fastest ;;
             "Проверить пинг всех (TCP)") tui_ping_all ;;
             "Проверить активный сервер через Xray (HTTP)") tui_ping_active_http ;;
             "Добавить ключ") tui_add_key ;;
             "Импорт из файла") tui_import_file ;;
+            "Подписки") tui_subscriptions ;;
             "Удалить сервер") tui_remove_server ;;
             "Переименовать сервер") tui_rename_server ;;
             "Назад") return 0 ;;
@@ -493,9 +699,10 @@ tui_settings() {
                 val="$( tui_menu "Тема (сейчас $old)" \
                     "catppuccin — мягкая пастель" \
                     "tokyo — неоновая синева" \
-                    "gruvbox — тёплая ретро" )" || continue
+                    "gruvbox — тёплая ретро" \
+                    "noctalia — цвета из обоев Noctalia" )" || continue
                 val="${val%% *}"
-                case "$val" in catppuccin|tokyo|gruvbox) ;; *) continue ;; esac
+                case "$val" in catppuccin|tokyo|gruvbox|noctalia) ;; *) continue ;; esac
                 state_update '.settings.theme = $v' --arg v "$val" && changed=true
                 load_theme "$val"
                 ;;

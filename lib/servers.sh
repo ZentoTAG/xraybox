@@ -154,9 +154,9 @@ import_uri_text() {
 
 add_from_file() {
     local file="$1" source="${2:-manual}" quiet="${3:-}"
-    [[ -r "$file" ]] || die "Файл недоступен: $file"
+    [[ -f "$file" && -r "$file" ]] || die "Файл недоступен или это не файл: $file"
     local raw decoded
-    raw="$(cat "$file")"
+    raw="$(cat -- "$file" 2>/dev/null | tr -d '\000')"
     [[ -n "$(trim "$raw")" ]] || die "Файл пуст: $file"
     if grep -q 'vless://' <<<"$raw"; then
         decoded="$raw"

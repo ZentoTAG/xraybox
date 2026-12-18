@@ -49,25 +49,72 @@ THEME_SUCCESS=114 THEME_WARN=221 THEME_ERR=203 THEME_INFO=111
 ICON_OK="✓" ICON_FAIL="✗" ICON_DOT="●" ICON_RING="○" ICON_PLAY="▶"
 THEME_LOADED=0
 
+# spec -> SGR foreground: "183" (256 palette) or "#rrggbb" (truecolor)
+_xb_paint() {
+    local spec="$1"
+    if [[ "$spec" =~ ^#[0-9a-fA-F]{6}$ ]]; then
+        printf '\033[38;2;%d;%d;%dm' "$((16#${spec:1:2}))" "$((16#${spec:3:2}))" "$((16#${spec:5:2}))"
+    elif [[ "$spec" =~ ^[0-9]+$ ]]; then
+        printf '\033[38;5;%sm' "$spec"
+    else
+        printf '\033[0m'
+    fi
+}
+
+# Noctalia wallpaper palette -> THEME_* specs (hex). rc 1 if unavailable.
+_theme_noctalia() {
+    local m="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/themes/matugen.json"
+    [[ -r "$m" ]] || return 1
+    have jq || return 1
+    local get
+    get() { jq -r --arg k "$1" '.defs[$k] // empty' "$m" 2>/dev/null; }
+    local primary secondary tertiary surface on_surface onsv error outline
+    primary="$(get primary)";      [[ "$primary" =~ ^#[0-9a-fA-F]{6}$ ]] || return 1
+    secondary="$(get secondary)";  [[ "$secondary" =~ ^# ]] || secondary="$primary"
+    tertiary="$(get tertiary)";    [[ "$tertiary" =~ ^# ]] || tertiary="$secondary"
+    surface="$(get surface)";      [[ "$surface" =~ ^# ]] || surface="#000000"
+    on_surface="$(get on_surface)"; [[ "$on_surface" =~ ^# ]] || on_surface="#e2e2e2"
+    onsv="$(get on_surface_variant)"; [[ "$onsv" =~ ^# ]] || onsv="$on_surface"
+    error="$(get error)";          [[ "$error" =~ ^# ]] || error="#ffb4ab"
+    outline="$(get outline)";      [[ "$outline" =~ ^# ]] || outline="$onsv"
+    THEME_ACCENT="$primary";  THEME_TEXT="$on_surface"; THEME_DIM="$onsv"
+    THEME_SEL_BG="$surface";   THEME_BORDER="$outline"
+    THEME_SUCCESS="$secondary"; THEME_WARN="$tertiary"; THEME_ERR="$error"; THEME_INFO="$primary"
+    return 0
+}
+
 load_theme() {
     local t="${1:-}" nerd
     if [[ -z "$t" ]]; then t="$(setting_get theme 2>/dev/null)"; fi
     [[ -n "$t" ]] || t=catppuccin
     THEME_NAME="$t"
+    THEME_BORDER=""
+    if [[ "$t" == "noctalia" ]]; then
+        if _theme_noctalia; then
+            THEME_NAME=noctalia
+        else
+            warn "Тема noctalia: не найдена палитра Noctalia — используется catppuccin"
+            t=catppuccin
+        fi
+    fi
     case "$t" in
+        noctalia)
+            : # THEME_* уже заданы _theme_noctalia
+            ;;
         tokyo)
-            THEME_ACCENT=141; THEME_TEXT=252; THEME_DIM=245; THEME_SEL_BG=237
+            THEME_ACCENT=141; THEME_TEXT=252; THEME_DIM=245; THEME_SEL_BG=237; THEME_BORDER=141
             THEME_SUCCESS=114; THEME_WARN=221; THEME_ERR=203; THEME_INFO=75
             ;;
         gruvbox)
-            THEME_ACCENT=214; THEME_TEXT=223; THEME_DIM=245; THEME_SEL_BG=237
+            THEME_ACCENT=214; THEME_TEXT=223; THEME_DIM=245; THEME_SEL_BG=237; THEME_BORDER=214
             THEME_SUCCESS=142; THEME_WARN=214; THEME_ERR=167; THEME_INFO=109
             ;;
         catppuccin|*)
-            THEME_ACCENT=183; THEME_TEXT=252; THEME_DIM=245; THEME_SEL_BG=237
+            THEME_ACCENT=183; THEME_TEXT=252; THEME_DIM=245; THEME_SEL_BG=237; THEME_BORDER=183
             THEME_SUCCESS=114; THEME_WARN=221; THEME_ERR=203; THEME_INFO=111
             ;;
     esac
+    [[ -z "$THEME_BORDER" ]] && THEME_BORDER="$THEME_ACCENT"
     nerd="$(setting_get nerd_fonts 2>/dev/null)"
     if [[ "$nerd" == "true" ]]; then
         ICON_OK=$'\uf00c'; ICON_FAIL=$'\uf00d'; ICON_DOT=$'\uf111'
@@ -76,17 +123,17 @@ load_theme() {
         ICON_OK="✓"; ICON_FAIL="✗"; ICON_DOT="●"; ICON_RING="○"; ICON_PLAY="▶"
     fi
     if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
-        printf -v C_RED '\033[38;5;%sm' "$THEME_ERR"
-        printf -v C_GREEN '\033[38;5;%sm' "$THEME_SUCCESS"
-        printf -v C_YELLOW '\033[38;5;%sm' "$THEME_WARN"
-        printf -v C_BLUE '\033[38;5;%sm' "$THEME_INFO"
-        printf -v C_CYAN '\033[38;5;%sm' "$THEME_INFO"
-        printf -v C_MAGENTA '\033[38;5;%sm' "$THEME_ACCENT"
-        printf -v C_DIM '\033[38;5;%sm' "$THEME_DIM"
-        printf -v C_BOLD '\033[1m'
-        printf -v C_RESET '\033[0m'
+        C_RED="$(_xb_paint "$THEME_ERR")"
+        C_GREEN="$(_xb_paint "$THEME_SUCCESS")"
+        C_YELLOW="$(_xb_paint "$THEME_WARN")"
+        C_BLUE="$(_xb_paint "$THEME_INFO")"
+        C_CYAN="$(_xb_paint "$THEME_INFO")"
+        C_MAGENTA="$(_xb_paint "$THEME_ACCENT")"
+        C_DIM="$(_xb_paint "$THEME_DIM")"
+        C_BOLD=$'\033[1m'
+        C_RESET=$'\033[0m'
         C_ACCENT="$C_MAGENTA"
-        printf -v C_BORDER '\033[38;5;%sm' "$THEME_ACCENT"
+        C_BORDER="$(_xb_paint "$THEME_BORDER")"
     elif [[ -n "${NO_COLOR:-}" || "${TERM:-}" == "dumb" ]]; then
         C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_MAGENTA=""
         C_CYAN=""; C_DIM=""; C_BOLD=""; C_RESET=""; C_ACCENT=""; C_BORDER=""
@@ -94,11 +141,23 @@ load_theme() {
     THEME_LOADED=1
 }
 
+# terminal rows/cols from winsize (stdin or /dev/tty); works inside $()
+ui_term_size() {
+    local sz
+    sz="$(stty size 2>/dev/null </dev/tty)" || sz="$(stty size 2>/dev/null)"
+    if [[ "$sz" =~ ^([0-9]+)\ +([0-9]+)$ ]]; then
+        printf '%s %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+        printf '24 80'
+    fi
+}
+
 ui_width() {
-    local w=80
-    if [[ -t 1 ]]; then w="$(tput cols 2>/dev/null || echo 80)"; fi
+    local w=80 sz
+    sz="$(ui_term_size)"
+    w="${sz##* }"
     [[ "$w" =~ ^[0-9]+$ ]] || w=80
-    (( w < 60 )) && w=60
+    (( w < 30 )) && w=30
     (( w > 110 )) && w=110
     printf '%s' "$w"
 }
@@ -153,7 +212,9 @@ ui_box_bottom() {
 }
 
 ui_box_row() {
-    local text="${1:-}" w="${2:-$(ui_width)}" inner=$((w - 4))
+    local text="${1:-}"
+    local w="${2:-$(ui_width)}"
+    local inner=$((w - 4))
     printf '%s│%s %s %s│%s\n' "$C_BORDER" "$C_RESET" \
         "$(ui_pad_right "$(ui_trunc "$text" "$inner")" "$inner")" "$C_BORDER" "$C_RESET"
 }
