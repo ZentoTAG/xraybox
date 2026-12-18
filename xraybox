@@ -39,7 +39,8 @@ ${C_BOLD}xraybox $VERSION${C_RESET} — менеджер Xray (VLESS / XHTTP / R
   $APP settings [show|set KEY VALUE]
     ключи: mixed_port, api_port, log_level, allow_lan, tun, tun_*,
            direct_domains, sub_proxy=auto|direct|own|tmp|env,
-           update_interval=<часы, 0=выкл>
+           update_interval=<часы, 0=выкл>,
+           theme=catppuccin|tokyo|gruvbox, nerd_fonts=true|false
   $APP ping [all|N|ID|ИМЯ] [--http]  проверить задержку
   $APP fastest              пинг всех и выбрать самый быстрый
   $APP sub add URL [--name NAME]
@@ -345,12 +346,26 @@ cmd_settings() {
             is_uint "$val" && (( val <= 8760 )) || die "update_interval: целое число часов 0..8760"
             state_update '.settings.update_interval = $v' --argjson v "$val" || die "Не удалось сохранить"
             ;;
+        theme)
+            case "$val" in
+                catppuccin|tokyo|gruvbox) ;;
+                *) die "theme: catppuccin|tokyo|gruvbox" ;;
+            esac
+            state_update '.settings.theme = $v' --arg v "$val" || die "Не удалось сохранить"
+            load_theme "$val"
+            ;;
+        nerd_fonts)
+            case "$val" in 1|true|yes) val=true ;; 0|false|no) val=false ;; *) die "nerd_fonts: true|false" ;; esac
+            state_update '.settings.nerd_fonts = $v' --argjson v "$val" || die "Не удалось сохранить"
+            load_theme
+            ;;
         *)
             die "Неизвестный ключ: $key"
             ;;
     esac
     if ! out="$(generate_config quiet 2>&1)"; then
         state_update '.settings = $s' --argjson s "$old_settings" >/dev/null 2>&1 || true
+        load_theme
         generate_config quiet >/dev/null 2>&1 || true
         err "Конфиг не прошёл проверку — изменение отменено"
         printf '%s\n' "$out" | tail -n 5 >&2
@@ -390,6 +405,7 @@ cmd_main() {
 
     require_cmd jq base64 sha1sum flock timeout
     init_data
+    load_theme
     cleanup_stale_tmp
     trap 'cleanup_tmp' EXIT
     case "$cmd" in

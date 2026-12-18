@@ -3,9 +3,25 @@
 # gum-based TUI.
 
 TUI_ACTIVE=0
+TUI_ALT=0
+
+tui_enter_alt() {
+    if [[ -t 1 && "${TERM:-}" != "dumb" ]]; then
+        printf '\e[?1049h\e[?25h'
+        TUI_ALT=1
+    fi
+}
+
+tui_leave_alt() {
+    if [[ "${TUI_ALT:-0}" == 1 ]]; then
+        printf '\e[?1049l'
+        TUI_ALT=0
+    fi
+}
 
 tui_cleanup() {
     TUI_ACTIVE=0
+    tui_leave_alt
     printf '\n'
     exit 0
 }
@@ -16,40 +32,56 @@ tui_need_gum() {
 }
 
 tui_clear() {
-    [[ -t 1 ]] && clear 2>/dev/null || true
+    if [[ "${TUI_ALT:-0}" == 1 ]]; then
+        printf '\e[H\e[2J'
+    elif [[ -t 1 ]]; then
+        clear 2>/dev/null || true
+    fi
 }
 
 tui_menu() {
     local header="$1"; shift
-    gum choose --header "$header" --height 15 --cursor "› " \
-        --cursor.foreground "212" \
-        --item.foreground "252" \
-        --selected.foreground "212" \
+    gum choose --header "$header" --height 18 --cursor "› " \
+        --cursor.foreground "$THEME_ACCENT" \
+        --header.foreground "$THEME_ACCENT" \
+        --item.foreground "$THEME_TEXT" \
+        --selected.foreground "$THEME_ACCENT" \
+        --selected.background "$THEME_SEL_BG" \
         "$@"
 }
 
 tui_header() {
-    local state_line active tun mixed api n
+    local state_line active tun mixed api n subs uptime active_name w
     n="$(server_count)"
+    subs="$(jq -r '.subscriptions | length' "$STATE_FILE" 2>/dev/null || echo 0)"
     active="$(active_id)"
     mixed="$(setting_get mixed_port)"; [[ -n "$mixed" ]] || mixed=12080
     api="$(setting_get api_port)"; [[ -n "$api" ]] || api=10085
-    tun="$(setting_get tun)"; [[ "$tun" == "true" ]] && tun="TUN: вкл" || tun="TUN: выкл"
-    if is_running; then
-        state_line="${C_GREEN}● запущен${C_RESET} (PID $(read_pid))"
+    tun="$(setting_get tun)"
+    if [[ "$tun" == "true" ]]; then
+        tun="${C_GREEN}${ICON_DOT} TUN ON${C_RESET}"
     else
-        state_line="${C_DIM}○ остановлен${C_RESET}"
+        tun="${C_DIM}${ICON_RING} TUN OFF${C_RESET}"
     fi
-    local active_name="—"
+    if is_running; then
+        uptime="$(process_uptime 2>/dev/null || echo '—')"
+        state_line="${C_GREEN}${ICON_DOT} запущен${C_RESET} (PID $(read_pid), uptime $uptime)"
+    else
+        state_line="${C_DIM}${ICON_RING} остановлен${C_RESET}"
+    fi
+    active_name="—"
     if [[ -n "$active" ]]; then
         active_name="$(jq -r --arg id "$active" '.servers[]|select(.id==$id)|.name' "$STATE_FILE" 2>/dev/null | head -n1)"
         [[ -n "$active_name" ]] || active_name="—"
     fi
-    printf '%s\n' "$(gum style --border rounded --border-foreground 212 --padding '0 2' --width 78 \
-        "xraybox $VERSION" \
-        "Xray: $state_line   Серверов: $n   $tun" \
-        "Активный: $active_name" \
-        "Прокси: 127.0.0.1:$mixed   API: 127.0.0.1:$api")"
+    w="$(ui_width)"
+    ui_box_top "xraybox $VERSION" "$w"
+    ui_box_row "Xray: $state_line   $tun" "$w"
+    ui_box_row "Активный: ${C_ACCENT}${active_name}${C_RESET}" "$w"
+    ui_box_row "Серверов: $n   Подписок: $subs" "$w"
+    ui_box_row "Прокси: 127.0.0.1:$mixed   API: 127.0.0.1:$api" "$w"
+    ui_box_row "${C_DIM}↑/↓ выбор · Enter ОК · Esc назад${C_RESET}" "$w"
+    ui_box_bottom "$w"
 }
 
 tui_pause() {
@@ -76,14 +108,19 @@ tui_choose_server_prompt() {
     done < <(servers_sorted | jq -r '[.idx, (.srv | tojson)] | @tsv')
     labels+=("← Назад")
 
-    selection="$(gum choose \
-        --header "$header · ↑/↓ — выбор, / — поиск, Enter — ОК, Esc — назад" \
+    selection="$(gum filter \
+        --header "$header · введите для поиска, Enter — ОК, Esc — назад" \
+        --placeholder "Поиск сервера…" \
+        --prompt "› " \
+        --indicator "${ICON_PLAY} " \
         --height 22 \
-        --cursor "› " \
-        --cursor.foreground "212" \
-        --header.foreground "99" \
-        --item.foreground "252" \
-        --selected.foreground "212" \
+        --indicator.foreground "$THEME_ACCENT" \
+        --header.foreground "$THEME_ACCENT" \
+        --text.foreground "$THEME_TEXT" \
+        --cursor-text.foreground "$THEME_ACCENT" \
+        --match.foreground "$THEME_ACCENT" \
+        --prompt.foreground "$THEME_ACCENT" \
+        --placeholder.foreground "$THEME_DIM" \
         "${labels[@]}")" || return 1
 
     [[ -n "$selection" && "$selection" != "← Назад" ]] || return 1
@@ -105,7 +142,7 @@ tui_pick_server() {
     have_pings="$(jq '[.servers[] | select((.ping // null) != null)] | length' "$STATE_FILE" 2>/dev/null)"
     if [[ "${have_pings:-0}" == "0" ]]; then
         tui_clear
-        (ping_all_servers tcp quiet) || true
+        ui_spin_run "Проверяю TCP-пинг…" ping_all_servers tcp quiet || true
     fi
 
     local idx
@@ -120,7 +157,7 @@ tui_pick_server() {
 
 tui_ping_all() {
     tui_clear
-    (ping_all_servers tcp) || true
+    ui_spin_run "Проверяю TCP-пинг всех серверов…" ping_all_servers tcp || true
     tui_pause
 }
 
@@ -133,14 +170,14 @@ tui_ping_active_http() {
     elif ! is_running; then
         ui_warn "Для реальной проверки через туннель сначала запустите Xray."
     else
-        (ping_server_http "$id") || true
+        ui_spin_run "Проверяю через туннель…" ping_server_http "$id" || true
     fi
     tui_pause
 }
 
 tui_auto_fastest() {
     tui_clear
-    if ! (auto_select_fastest); then
+    if ! ui_spin_run "Ищу самый быстрый сервер…" auto_select_fastest; then
         tui_pause
         return 0
     fi
@@ -253,12 +290,12 @@ tui_subscriptions() {
                 [[ -n "$(trim "$url")" ]] || continue
                 name="$(gum input --header "Имя (пусто — авто)" --width 50)" || true
                 tui_clear
-                (subscription_add "$(trim "$url")" "$(trim "$name")") || true
+                ui_spin_run "Загружаю подписку…" subscription_add "$(trim "$url")" "$(trim "$name")" || true
                 tui_pause
                 ;;
             "Обновить все")
                 tui_clear
-                (subscription_update_all) || true
+                ui_spin_run "Обновляю подписки…" subscription_update_all || true
                 tui_pause
                 ;;
             "Обновить одну")
@@ -279,7 +316,7 @@ tui_subscriptions() {
                 [[ "$selection" != "← Назад" ]] || continue
                 idx="${selection%% — *}"
                 tui_clear
-                (subscription_update_one "$idx") || true
+                ui_spin_run "Обновляю подписку…" subscription_update_one "$idx" || true
                 tui_pause
                 ;;
             "Удалить подписку")
@@ -360,6 +397,8 @@ tui_settings() {
             "Домены напрямую" \
             "Прокси для подписок" \
             "Автообновление подписок (ч)" \
+            "Тема оформления" \
+            "Nerd Font иконки" \
             "Назад")"; then
             return 0
         fi
@@ -449,6 +488,26 @@ tui_settings() {
                 is_uint "$val" && (( val <= 8760 )) || { ui_err "Нужно целое 0..8760"; tui_pause; continue; }
                 state_update '.settings.update_interval = $v' --argjson v "$val" && changed=true
                 ;;
+            "Тема оформления")
+                old="$(setting_get theme)"; [[ -n "$old" ]] || old=catppuccin
+                val="$( tui_menu "Тема (сейчас $old)" \
+                    "catppuccin — мягкая пастель" \
+                    "tokyo — неоновая синева" \
+                    "gruvbox — тёплая ретро" )" || continue
+                val="${val%% *}"
+                case "$val" in catppuccin|tokyo|gruvbox) ;; *) continue ;; esac
+                state_update '.settings.theme = $v' --arg v "$val" && changed=true
+                load_theme "$val"
+                ;;
+            "Nerd Font иконки")
+                old="$(setting_get nerd_fonts)"; [[ "$old" == "true" ]] && old="вкл" || old="выкл"
+                if gum confirm --affirmative "Вкл" --negative "Выкл" "Использовать Nerd Font иконки? (сейчас $old)"; then
+                    state_update '.settings.nerd_fonts = true' && changed=true
+                else
+                    state_update '.settings.nerd_fonts = false' && changed=true
+                fi
+                load_theme
+                ;;
             "Назад") return 0 ;;
         esac
         if [[ "$changed" == true ]]; then
@@ -457,6 +516,7 @@ tui_settings() {
             else
                 # Never leave state.json with settings that Xray rejects.
                 state_update '.settings = $s' --argjson s "$old_settings" >/dev/null 2>&1 || true
+                load_theme
                 generate_config quiet >/dev/null 2>&1 || true
                 ui_err "Конфиг не прошёл проверку — изменения отменены"
                 printf '%s\n' "$out" | tail -n 5 >&2
@@ -514,7 +574,7 @@ tui_config() {
 
 tui_doctor() {
     tui_clear
-    (doctor) || true
+    ui_spin_run "Диагностика…" doctor || true
     tui_pause
 }
 
@@ -522,8 +582,11 @@ tui_main() {
     tui_need_gum
     init_data
     require_runtime
+    load_theme
     TUI_ACTIVE=1
+    tui_enter_alt
     trap 'tui_cleanup' INT TERM
+    trap 'tui_leave_alt' EXIT
     subscriptions_auto_update_bg
     while true; do
         tui_clear

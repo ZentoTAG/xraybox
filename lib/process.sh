@@ -418,7 +418,7 @@ process_uptime() {
 
 status_xray() {
     init_data
-    local active active_name n mixed api tun
+    local active active_name n mixed api tun w tun_badge
     n="$(server_count)"
     active="$(active_id)"
     active_name="$(jq -r --arg id "$active" '.servers[] | select(.id == $id) | .name' "$STATE_FILE" 2>/dev/null | head -n1)"
@@ -426,22 +426,34 @@ status_xray() {
     mixed="$(setting_get mixed_port)"; [[ -n "$mixed" ]] || mixed=12080
     api="$(setting_get api_port)"; [[ -n "$api" ]] || api=10085
     tun="$(setting_get tun)"; [[ "$tun" == "true" ]] || tun=false
+    if [[ "$tun" == true ]]; then
+        tun_badge="${C_GREEN}${ICON_DOT} TUN ON${C_RESET}"
+    else
+        tun_badge="${C_DIM}${ICON_RING} TUN OFF${C_RESET}"
+    fi
+    w="$(ui_width)"
+    ui_box_top "$APP status" "$w"
 
     if is_running; then
         local pid owner health
         pid="$(read_pid)"
         owner="$(pid_owner "$pid")"
-        if api_health; then health="${C_GREEN}OK${C_RESET}"; else health="${C_RED}нет ответа${C_RESET}"; fi
-        printf '%s\n' "${C_GREEN}● Xray запущен${C_RESET}  PID $pid  (uptime $(process_uptime))"
-        printf '  Активный: %s\n' "$active_name"
-        printf '  Серверов: %s   TUN: %s   owner uid: %s\n' "$n" "$([[ "$tun" == true ]] && echo "вкл" || echo "выкл")" "${owner:-?}"
-        printf '  Mixed:   127.0.0.1:%s\n' "$mixed"
-        printf '  API:     127.0.0.1:%s  %s\n' "$api" "$health"
-        [[ -f "$CONFIG_FILE" ]] && printf '  Конфиг:  %s (%s)\n' "$CONFIG_FILE" "$(date -r "$CONFIG_FILE" '+%H:%M:%S')"
+        if api_health; then health="${C_GREEN}${ICON_OK} OK${C_RESET}"; else health="${C_RED}${ICON_FAIL} нет ответа${C_RESET}"; fi
+        ui_box_row "${C_GREEN}${ICON_DOT} Xray запущен${C_RESET}  PID $pid  uptime $(process_uptime)" "$w"
+        ui_box_row "Активный: ${C_ACCENT}${active_name}${C_RESET}" "$w"
+        ui_box_row "Серверов: $n   $tun_badge   owner uid: ${owner:-?}" "$w"
+        ui_box_row "Mixed: 127.0.0.1:$mixed   API: 127.0.0.1:$api  $health" "$w"
+        [[ -f "$CONFIG_FILE" ]] && ui_box_row "Конфиг: $CONFIG_FILE ($(date -r "$CONFIG_FILE" '+%H:%M:%S'))" "$w"
     else
-        printf '%s\n' "${C_DIM}○ Xray остановлен${C_RESET}"
-        printf '  Активный: %s   Серверов: %s   TUN: %s\n' "$active_name" "$n" "$([[ "$tun" == true ]] && echo "вкл" || echo "выкл")"
-        [[ -f "$TUN_STATE_FILE" ]] && warn "Остались записи TUN-маршрутов: $TUN_STATE_FILE (очистятся при stop/start)"
+        ui_box_row "${C_DIM}${ICON_RING} Xray остановлен${C_RESET}" "$w"
+        ui_box_row "Активный: ${C_ACCENT}${active_name}${C_RESET}   Серверов: $n   $tun_badge" "$w"
+        if [[ -f "$TUN_STATE_FILE" ]]; then
+            ui_box_row "${C_YELLOW}Остались записи TUN-маршрутов: $TUN_STATE_FILE${C_RESET}" "$w"
+        fi
+    fi
+    ui_box_bottom "$w"
+    if ! is_running && [[ -f "$TUN_STATE_FILE" ]]; then
+        warn "Остались записи TUN-маршрутов: $TUN_STATE_FILE (очистятся при stop/start)"
     fi
     return 0
 }

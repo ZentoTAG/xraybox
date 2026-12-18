@@ -36,6 +36,179 @@ else
     C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_MAGENTA=""
     C_CYAN=""; C_DIM=""; C_BOLD=""; C_RESET=""
 fi
+C_ACCENT="${C_MAGENTA}"
+C_BORDER="${C_DIM}"
+
+# ---------------------------------------------------------------------------
+# Theme / UI look
+# ---------------------------------------------------------------------------
+
+THEME_NAME="catppuccin"
+THEME_ACCENT=183 THEME_TEXT=252 THEME_DIM=245 THEME_SEL_BG=237
+THEME_SUCCESS=114 THEME_WARN=221 THEME_ERR=203 THEME_INFO=111
+ICON_OK="✓" ICON_FAIL="✗" ICON_DOT="●" ICON_RING="○" ICON_PLAY="▶"
+THEME_LOADED=0
+
+load_theme() {
+    local t="${1:-}" nerd
+    if [[ -z "$t" ]]; then t="$(setting_get theme 2>/dev/null)"; fi
+    [[ -n "$t" ]] || t=catppuccin
+    THEME_NAME="$t"
+    case "$t" in
+        tokyo)
+            THEME_ACCENT=141; THEME_TEXT=252; THEME_DIM=245; THEME_SEL_BG=237
+            THEME_SUCCESS=114; THEME_WARN=221; THEME_ERR=203; THEME_INFO=75
+            ;;
+        gruvbox)
+            THEME_ACCENT=214; THEME_TEXT=223; THEME_DIM=245; THEME_SEL_BG=237
+            THEME_SUCCESS=142; THEME_WARN=214; THEME_ERR=167; THEME_INFO=109
+            ;;
+        catppuccin|*)
+            THEME_ACCENT=183; THEME_TEXT=252; THEME_DIM=245; THEME_SEL_BG=237
+            THEME_SUCCESS=114; THEME_WARN=221; THEME_ERR=203; THEME_INFO=111
+            ;;
+    esac
+    nerd="$(setting_get nerd_fonts 2>/dev/null)"
+    if [[ "$nerd" == "true" ]]; then
+        ICON_OK=$'\uf00c'; ICON_FAIL=$'\uf00d'; ICON_DOT=$'\uf111'
+        ICON_RING=$'\uf10c'; ICON_PLAY=$'\uf04b'
+    else
+        ICON_OK="✓"; ICON_FAIL="✗"; ICON_DOT="●"; ICON_RING="○"; ICON_PLAY="▶"
+    fi
+    if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+        printf -v C_RED '\033[38;5;%sm' "$THEME_ERR"
+        printf -v C_GREEN '\033[38;5;%sm' "$THEME_SUCCESS"
+        printf -v C_YELLOW '\033[38;5;%sm' "$THEME_WARN"
+        printf -v C_BLUE '\033[38;5;%sm' "$THEME_INFO"
+        printf -v C_CYAN '\033[38;5;%sm' "$THEME_INFO"
+        printf -v C_MAGENTA '\033[38;5;%sm' "$THEME_ACCENT"
+        printf -v C_DIM '\033[38;5;%sm' "$THEME_DIM"
+        printf -v C_BOLD '\033[1m'
+        printf -v C_RESET '\033[0m'
+        C_ACCENT="$C_MAGENTA"
+        printf -v C_BORDER '\033[38;5;%sm' "$THEME_ACCENT"
+    elif [[ -n "${NO_COLOR:-}" || "${TERM:-}" == "dumb" ]]; then
+        C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_MAGENTA=""
+        C_CYAN=""; C_DIM=""; C_BOLD=""; C_RESET=""; C_ACCENT=""; C_BORDER=""
+    fi
+    THEME_LOADED=1
+}
+
+ui_width() {
+    local w=80
+    if [[ -t 1 ]]; then w="$(tput cols 2>/dev/null || echo 80)"; fi
+    [[ "$w" =~ ^[0-9]+$ ]] || w=80
+    (( w < 60 )) && w=60
+    (( w > 110 )) && w=110
+    printf '%s' "$w"
+}
+
+strip_ansi() {
+    printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;?]*[a-zA-Z]//g'
+}
+
+visible_len() {
+    local s n
+    s="$(strip_ansi "$1")"
+    n="$(printf '%s' "$s" | wc -L 2>/dev/null | tr -d ' ')"
+    [[ "$n" =~ ^[0-9]+$ ]] || n=${#s}
+    printf '%s' "$n"
+}
+
+ui_repeat() {
+    local n="${1:-0}" ch="${2:-─}" out="" i
+    (( n > 0 )) || return 0
+    for ((i = 0; i < n; i++)); do out+="$ch"; done
+    printf '%s' "$out"
+}
+
+ui_pad_right() {
+    local s="$1" width="$2" len pad
+    len="$(visible_len "$s")"
+    pad=$(( width - len ))
+    (( pad < 0 )) && pad=0
+    printf '%s%*s' "$s" "$pad" ''
+}
+
+ui_trunc() {
+    local s="$1" max="$2"
+    while [[ -n "$s" ]] && (( $(visible_len "$s") > max )); do
+        s="${s%?}"
+    done
+    printf '%s' "$s"
+}
+
+ui_box_top() {
+    local title="${1:-}" w="${2:-$(ui_width)}" t fill
+    t=""
+    [[ -n "$title" ]] && t="─ $title "
+    fill=$(( w - 2 - $(visible_len "$t") ))
+    (( fill < 0 )) && fill=0
+    printf '%s╭%s%s╮%s\n' "$C_BORDER" "$t" "$(ui_repeat "$fill" '─')" "$C_RESET"
+}
+
+ui_box_bottom() {
+    local w="${1:-$(ui_width)}"
+    printf '%s╰%s╯%s\n' "$C_BORDER" "$(ui_repeat $((w - 2)) '─')" "$C_RESET"
+}
+
+ui_box_row() {
+    local text="${1:-}" w="${2:-$(ui_width)}" inner=$((w - 4))
+    printf '%s│%s %s %s│%s\n' "$C_BORDER" "$C_RESET" \
+        "$(ui_pad_right "$(ui_trunc "$text" "$inner")" "$inner")" "$C_BORDER" "$C_RESET"
+}
+
+ping_bar() {
+    # ping_bar <ms> -> colored bar + latency (or placeholder)
+    local ms="$1" width=10 filled cells col bar
+    if [[ ! "$ms" =~ ^-?[0-9]+$ ]]; then
+        printf '%s—%s' "$C_DIM" "$C_RESET"
+        return 0
+    fi
+    if (( ms <= 0 )); then
+        printf '%s%s нет ответа%s' "$C_RED" "$ICON_FAIL" "$C_RESET"
+        return 0
+    fi
+    if (( ms <= 60 )); then col="$C_GREEN"
+    elif (( ms <= 200 )); then col="$C_YELLOW"
+    else col="$C_RED"; fi
+    filled=$(( 100 - ms / 5 ))
+    (( filled < 1 )) && filled=1
+    (( filled > 100 )) && filled=100
+    cells=$(( filled * width / 100 ))
+    bar="$(ui_repeat "$cells" '█')$(ui_repeat $((width - cells)) '░')"
+    printf '%s%s%s %4s ms' "$col" "$bar" "$C_RESET" "$ms"
+}
+
+ui_badge() {
+    # ui_badge <text> <color>
+    printf '%s%s%s' "${2:-$C_ACCENT}" "$1" "$C_RESET"
+}
+
+ui_spin_run() {
+    # ui_spin_run <title> <command...>
+    # Runs a non-interactive command behind a spinner; prints its output at the end.
+    local title="$1"
+    shift
+    if ! have gum || [[ ! -t 1 ]]; then
+        ( "$@" )
+        return $?
+    fi
+    local out rc spin
+    out="$(mktemp "${DATA_DIR:-${TMPDIR:-/tmp}}/.spin.XXXXXX")" || { "$@"; return $?; }
+    tmp_register "$out"
+    gum spin --spinner dot --title "$title" \
+        --spinner.foreground "$THEME_ACCENT" --title.foreground "$THEME_TEXT" \
+        -- sleep 600 </dev/null >/dev/tty 2>&1 &
+    spin=$!
+    ( "$@" ) >"$out" 2>&1
+    rc=$?
+    kill "$spin" 2>/dev/null || true
+    wait "$spin" 2>/dev/null || true
+    cat "$out"
+    rm -f "$out"; tmp_unregister "$out"
+    return "$rc"
+}
 
 msg()  { printf '%s\n' "$*"; }
 info() { printf '%s %s\n' "${C_BLUE}→${C_RESET}" "$*"; }
@@ -287,7 +460,9 @@ init_data() {
                 tun_metric: 1,
                 sub_proxy: "auto",
                 update_interval: 0,
-                last_good_server: ""
+                last_good_server: "",
+                theme: "catppuccin",
+                nerd_fonts: false
             }
         }' >"$tmp" || { rm -f "$tmp"; die "jq failed"; }
         chmod 600 "$tmp"
@@ -300,14 +475,16 @@ init_data() {
     fi
     # Backfill settings added in newer versions without touching user values.
     # Written directly (not via state_update) to avoid recursing into init_data.
-    if ! jq -e '.settings | has("sub_proxy") and has("update_interval") and has("last_good_server")' \
+    if ! jq -e '.settings | has("sub_proxy") and has("update_interval") and has("last_good_server") and has("theme") and has("nerd_fonts")' \
         "$STATE_FILE" >/dev/null 2>&1; then
         local btmp
         btmp="$(mktemp "$DATA_DIR/.state.XXXXXX")" || return 0
         if jq '
             .settings.sub_proxy = (.settings.sub_proxy // "auto") |
             .settings.update_interval = (.settings.update_interval // 0) |
-            .settings.last_good_server = (.settings.last_good_server // "")
+            .settings.last_good_server = (.settings.last_good_server // "") |
+            .settings.theme = (.settings.theme // "catppuccin") |
+            .settings.nerd_fonts = (.settings.nerd_fonts // false)
         ' "$STATE_FILE" >"$btmp" 2>/dev/null; then
             chmod 600 "$btmp"
             mv -f "$btmp" "$STATE_FILE" 2>/dev/null || rm -f "$btmp"
@@ -349,7 +526,7 @@ cleanup_stale_tmp() {
     find "$DATA_DIR" -maxdepth 1 \
         \( -name '.ping.*' -o -name '.curl.*' -o -name '.fetch.*' -o -name '.gen.*' \
            -o -name '.ado.*' -o -name '.config-test.*' -o -name '.tun-doctor.*' \
-           -o -name '.tmp-xray.*' -o -name '.state-init.*' -o -name '.state.*' \) \
+           -o -name '.tmp-xray.*' -o -name '.state-init.*' -o -name '.state.*' -o -name '.spin.*' \) \
         -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
 }
 
@@ -531,20 +708,58 @@ resolve_server_or_die() {
 }
 
 list_servers() {
-    local n active i srv
+    local n active i srv w namew pingw=18 trw=14 addrw avail
     n="$(server_count)"
     active="$(active_id)"
     if (( n == 0 )); then
         msg "Серверов пока нет. Добавьте ключ: $APP add 'vless://...'"
         return 0
     fi
-    printf '%s\n' "${C_DIM}   #  ст имя                                пинг       транспорт         адрес${C_RESET}"
+    w="$(ui_width)"
+    if (( w >= 100 )); then
+        namew=36
+        addrw=$(( w - 16 - namew - pingw - trw ))
+        (( addrw > 28 )) && addrw=28
+    else
+        addrw=12
+        namew=$(( w - 16 - addrw - pingw - trw ))
+        (( namew < 14 )) && namew=14
+    fi
+    avail="$addrw"
+    printf '%s  #  ст %s  %s  %s  %s%s\n' "${C_BOLD}${C_DIM}" \
+        "$(ui_pad_right "ИМЯ" "$namew")" \
+        "$(ui_pad_right "ПИНГ" "$pingw")" \
+        "$(ui_pad_right "ТРАНСПОРТ" "$trw")" "АДРЕС" "${C_RESET}"
     while IFS=$'\t' read -r i srv; do
         [[ -n "$srv" ]] || continue
-        server_label "$srv" "$i" "$active"
-        printf '\n'
+        local name transport security host port ping mark pingstr trcol trstr addr
+        name="$(jq -r '.name' <<<"$srv")"
+        transport="$(jq -r '.transport // "tcp"' <<<"$srv")"
+        security="$(jq -r '.security // "none"' <<<"$srv")"
+        host="$(jq -r '.host' <<<"$srv")"
+        port="$(jq -r '.port' <<<"$srv")"
+        ping="$(jq -r '.ping // empty' <<<"$srv")"
+        if [[ -n "$active" && "$(jq -r '.id' <<<"$srv")" == "$active" ]]; then
+            mark="${C_ACCENT}${ICON_PLAY}${C_RESET}"
+        else
+            mark=" "
+        fi
+        pingstr="$(ping_bar "$ping")"
+        case "$security" in
+            reality) trcol="$C_MAGENTA" ;;
+            tls) trcol="$C_CYAN" ;;
+            *) trcol="$C_DIM" ;;
+        esac
+        trstr="${trcol}[${transport}/${security}]${C_RESET}"
+        addr="${host}:${port}"
+        printf ' %2s. %s  %s  %s  %s  %s\n' "$i" "$mark" \
+            "$(ui_pad_right "$(ui_trunc "$name" "$namew")" "$namew")" \
+            "$(ui_pad_right "$pingstr" "$pingw")" \
+            "$(ui_pad_right "$trstr" "$trw")" \
+            "$(ui_trunc "$addr" "$avail")"
     done < <(servers_sorted | jq -r '[.idx, (.srv | tojson)] | @tsv')
-    printf '%s\n' "${C_DIM}● активный · ✗ нет ответа на TCP-пинге · — пинг ещё не проверялся${C_RESET}"
+    printf '%s%s активный · %s нет ответа на TCP-пинге · — пинг ещё не проверялся%s\n' \
+        "$C_DIM" "$ICON_PLAY" "$ICON_FAIL" "$C_RESET"
 }
 
 # ---------------------------------------------------------------------------
