@@ -249,21 +249,59 @@ tui_pause() {
 }
 
 tui_choose_server_prompt() {
-    # Вспомогательная функция выбора сервера: список отсортирован по пингу,
-    # но номера остаются «постоянными» (индекс в state.json), чтобы `use N`
-    # работал предсказуемо и после сортировки.
+    # Список сортирован по пингу, выбор возвращается по id сервера.
     local header="$1"
-    local n active labels=() srv i selection idx
-    n="$(server_count)"
-    if (( n == 0 )); then
+    local -a labels=()
+    local -A id_by_label=()
+    local id idx mark name transport security host port ping_ms ping_str label selection
+
+    while IFS=$'\x1f' read -r id idx mark name transport security host port ping_ms; do
+        [[ -n "$id" ]] || continue
+        if [[ ! "$ping_ms" =~ ^-?[0-9]+$ ]]; then
+            ping_str="—"
+        elif (( ping_ms <= 0 )); then
+            ping_str="✗"
+        else
+            ping_str="${ping_ms} ms"
+        fi
+        printf -v label '%s. [%s] %s · %s · %s/%s · %s:%s' \
+            "$idx" "$mark" "$name" "$ping_str" \
+            "$transport" "$security" "$host" "$port"
+        labels+=("$label")
+        id_by_label["$label"]="$id"
+    done < <(jq -r '
+        def pingnum:
+            (.ping // null) as $p
+            | if ($p | type) == "number" then $p
+              elif ($p | type) == "string" then ($p | tonumber? // null)
+              else null end;
+        (.settings.active // "") as $active
+        | .servers
+        | to_entries
+        | map({idx: (.key + 1), srv: .value})
+        | sort_by(.srv |
+            pingnum as $p
+            | if $p == null then [1, 0]
+              elif $p > 0 then [0, $p]
+              else [2, 0] end)
+        | .[]
+        | [
+            .srv.id,
+            (.idx | tostring),
+            (if .srv.id == $active then "●" else " " end),
+            (.srv.name // ""),
+            (.srv.transport // "tcp"),
+            (.srv.security // "none"),
+            (.srv.host // ""),
+            (.srv.port // 0 | tostring),
+            (.srv.ping // "" | tostring)
+          ] | join("\u001f")
+    ' "$STATE_FILE" 2>/dev/null)
+
+    if (( ${#labels[@]} == 0 )); then
         ui_warn "Серверов нет. Сначала добавьте ключ." >&2
         return 1
     fi
-    active="$(active_id)"
-    while IFS=$'\t' read -r i srv; do
-        [[ -n "$srv" ]] || continue
-        labels+=("$(server_label "$srv" "$i" "$active")")
-    done < <(servers_sorted | jq -r '[.idx, (.srv | tojson)] | @tsv')
     labels+=("← Назад")
 
     selection="$(gum filter \
@@ -282,9 +320,9 @@ tui_choose_server_prompt() {
         "${labels[@]}")" || return 1
 
     [[ -n "$selection" && "$selection" != "← Назад" ]] || return 1
-    idx="$(sed -n 's/^ *\([0-9][0-9]*\)\..*/\1/p' <<<"$selection" | head -n1)"
-    [[ -n "$idx" ]] || return 1
-    printf '%s' "$idx"
+    id="${id_by_label[$selection]:-}"
+    [[ -n "$id" ]] || return 1
+    printf '%s' "$id"
 }
 
 tui_maybe_start_xray() {
