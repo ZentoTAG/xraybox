@@ -39,207 +39,47 @@ tui_clear() {
     fi
 }
 
-# --- custom menu with cursor-position memory -------------------------------
-# gum choose cannot set an initial cursor position, so menus are drawn
-# ourselves on /dev/tty. Position is persisted per menu signature in
-# $DATA_DIR/menu-pos.tsv so returning from a submenu restores the cursor.
-
-MENU_ITEMS=()
-
-_menu_pos_file() {
-    printf '%s/menu-pos.tsv' "${DATA_DIR:-$HOME/.local/share/xraybox}"
-}
-
-_menu_pos_get() {
-    local f
-    f="$(_menu_pos_file)"
-    [[ -f "$f" ]] || return 0
-    awk -F'\t' -v k="$1" '$1==k {print $2; exit}' "$f"
-}
-
-_menu_pos_set() {
-    local f k="$1" v="$2" tmp
-    f="$(_menu_pos_file)"
-    tmp="$f.tmp.$$"
-    { [[ -f "$f" ]] && awk -F'\t' -v k="$k" '$1!=k' "$f"
-      printf '%s\t%s\n' "$k" "$v"; } >"$tmp" 2>/dev/null && mv "$tmp" "$f"
-    rm -f "$tmp"
-}
-
-tui_menu_paint() {
-    # $1=header $2=start $3=view $4=idx ; items in MENU_ITEMS
-    local header="$1" start="$2" view="$3" idx="$4"
-    local w maxlen i line pad hint=""
-    w="$(ui_width)"
-    maxlen=$(( w - 6 )); (( maxlen < 8 )) && maxlen=8
-    printf '\r\e[K  %s%s%s%s\n' "$C_ACCENT$C_BOLD" "$(ui_trunc "$header" $(( w - 2 )))" "$C_RESET" ""
-    for (( i = start; i < start + view && i < ${#MENU_ITEMS[@]}; i++ )); do
-        line="$(ui_trunc "${MENU_ITEMS[$i]}" "$maxlen")"
-        if (( i == idx )); then
-            pad=$(( w - 4 - $(visible_len "$line") ))
-            (( pad < 0 )) && pad=0
-            printf '\r\e[K\e[7m  %s%s%*s%s\e[0m\n' "$C_ACCENT" "$line" "$pad" "" "$C_RESET"
-        else
-            printf '\r\e[K    %s%s\n' "$line" "$C_RESET"
-        fi
-    done
-    (( start > 0 )) && hint="${hint}↑${start} "
-    (( start + view < ${#MENU_ITEMS[@]} )) && hint="${hint}↓$(( ${#MENU_ITEMS[@]} - start - view )) "
-    printf '\r\e[K  %s%s%s%s\n' "$C_DIM" "$(ui_trunc "${hint}↑/↓ · j/k · Enter — выбрать · Esc/q — отмена" $(( w - 2 )))" "$C_RESET" ""
-    printf '\e[J'
-}
-
-# drain queued input (key autorepeat backlog) so held keys stop after release
-_menu_flush_input() {
-    local _
-    while IFS= read -rsn1 -t 0.01 _; do :; done
-}
-
 tui_menu() {
     local header="$1"; shift
     local -a items=("$@")
     (( ${#items[@]} > 0 )) || return 1
-
-    if [[ ! -t 0 || ! -w /dev/tty ]]; then
-        have gum && gum choose --header "$header" --height 18 --cursor "› " \
-            --cursor.foreground "$C_ACCENT" \
-            --header.foreground "$C_ACCENT" \
-            --item.foreground "$THEME_TEXT" \
-            --selected.foreground "$C_ACCENT" \
-            --selected.background "$THEME_SEL_BG" \
-            "${items[@]}" 2>/dev/null && return 0
-        return 1
-    fi
-
-    local mkey idx
-    mkey="$(printf '%s\n' "$header" "${items[@]}" | sha1sum | cut -c1-16)"
-    idx="$(_menu_pos_get "$mkey")"
-    [[ "$idx" =~ ^[0-9]+$ ]] || idx=0
-    (( idx >= ${#items[@]} )) && idx=0
-
-    MENU_ITEMS=("${items[@]}")
-
-    local rows view start drawn=0 k k2 k3 k4 kc c j cand vis
-    local n=${#items[@]}
-    start=0
-
-    local cols last_sig="" flush
-    while true; do
-        local sz; sz="$(ui_term_size)"
-        rows="${sz%% *}"; cols="${sz##* }"
-        [[ "$rows" =~ ^[0-9]+$ ]] || rows=24
-        [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
-        (( rows < 12 )) && rows=12
-        view=$(( rows - 9 ))
-        (( view < 4 )) && view=4
-        (( view > n )) && view=$n
-        if (( idx < start )); then start=$idx; fi
-        if (( idx >= start + view )); then start=$(( idx - view + 1 )); fi
-        if (( start + view > n )); then start=$(( n - view )); (( start < 0 )) && start=0; fi
-
-        local sig="$rows:$cols:$start:$view:$idx"
-        if [[ "$sig" != "$last_sig" || $drawn -eq 0 ]]; then
-            {
-                (( drawn > 0 )) && printf '\e[%dA' "$drawn"
-                tui_menu_paint "$header" "$start" "$view" "$idx"
-            } > /dev/tty
-            vis=$(( n - start )); (( vis > view )) && vis=$view
-            drawn=$(( vis + 2 ))
-            last_sig="$sig"
-        fi
-
-        flush=0
-        IFS= read -rsn1 -d '' k || { _menu_pos_set "$mkey" "$idx"; printf '\e[%dA\r\e[J' "$drawn" > /dev/tty; return 1; }
-        case "$k" in
-            $'\e')
-                IFS= read -rsn1 -t 0.05 k2 || k2=""
-                if [[ "$k2" == "[" || "$k2" == "O" ]]; then
-                    IFS= read -rsn1 -t 0.05 k3 || k3=""
-                    if [[ "$k3" =~ ^[0-9]$ ]]; then
-                        k4="$k3"
-                        while IFS= read -rsn1 -t 0.02 k3 && [[ "$k3" != "~" ]]; do k4+="$k3"; done
-                        k3="$k4~"
-                    fi
-                    case "$k3" in
-                        A|k) (( idx = (idx - 1 + n) % n )); flush=1 ;;
-                        B|j) (( idx = (idx + 1) % n )); flush=1 ;;
-                        H|1~|7~|g) idx=0; flush=1 ;;
-                        F|4~|8~|G) idx=$(( n - 1 )); flush=1 ;;
-                        5~) (( idx = idx - view < 0 ? 0 : idx - view )); flush=1 ;;
-                        6~) (( idx = idx + view >= n ? n - 1 : idx + view )); flush=1 ;;
-                    esac
-                else
-                    # lone Esc or Esc+key -> cancel
-                    _menu_pos_set "$mkey" "$idx"
-                    printf '\e[%dA\r\e[J' "$drawn" > /dev/tty
-                    return 1
-                fi
-                ;;
-            $'\r'|$'\n')
-                _menu_pos_set "$mkey" "$idx"
-                printf '\e[%dA\r\e[J' "$drawn" > /dev/tty
-                printf '%s\n' "${items[$idx]}"
-                return 0
-                ;;
-            q|Q)
-                _menu_pos_set "$mkey" "$idx"
-                printf '\e[%dA\r\e[J' "$drawn" > /dev/tty
-                return 1
-                ;;
-            j|$'\x0e') (( idx = (idx + 1) % n )); flush=1 ;;
-            k|$'\x10') (( idx = (idx - 1 + n) % n )); flush=1 ;;
-            g) idx=0; flush=1 ;;
-            G) idx=$(( n - 1 )); flush=1 ;;
-            *)
-                # type-ahead on printable ASCII: jump to next matching item
-                kc=$(printf '%d' "'$k" 2>/dev/null || echo 0)
-                if (( kc >= 32 && kc <= 126 )); then
-                    c="${k,,}"
-                    for (( j = 1; j <= n; j++ )); do
-                        cand=$(( (idx + j) % n ))
-                        if [[ "${items[$cand]^^}" == "$c"* ]]; then
-                            idx=$cand; flush=1; break
-                        fi
-                    done
-                fi
-                ;;
-        esac
-        (( flush )) && _menu_flush_input
-    done
+    gum choose --header "$header" --height 18 "${items[@]}"
 }
 
 tui_header() {
-    local state_line active tun mixed api n subs uptime active_name w
-    n="$(server_count)"
-    subs="$(jq -r '.subscriptions | length' "$STATE_FILE" 2>/dev/null || echo 0)"
-    active="$(active_id)"
-    mixed="$(setting_get mixed_port)"; [[ -n "$mixed" ]] || mixed=12080
-    api="$(setting_get api_port)"; [[ -n "$api" ]] || api=10085
-    tun="$(setting_get tun)"
+    local state_line active_name n subs tun mixed api uptime header_data
+    header_data="$(jq -r '
+        (.settings.active // "") as $active
+        | [
+            (.servers | length),
+            (.subscriptions // [] | length),
+            (([.servers[]? | select(.id == $active) | .name][0]) // "—"),
+            (.settings.tun // false),
+            (.settings.mixed_port // 12080),
+            (.settings.api_port // 10085)
+          ] | @tsv
+    ' "$STATE_FILE" 2>/dev/null || true)"
+    IFS=$'\t' read -r n subs active_name tun mixed api <<<"$header_data"
+    n="${n:-0}"
+    subs="${subs:-0}"
+    active_name="${active_name:-—}"
+    tun="${tun:-false}"
+    mixed="${mixed:-12080}"
+    api="${api:-10085}"
     if [[ "$tun" == "true" ]]; then
-        tun="${C_GREEN}${ICON_DOT} TUN ON${C_RESET}"
+        tun="TUN ON"
     else
-        tun="${C_DIM}${ICON_RING} TUN OFF${C_RESET}"
+        tun="TUN OFF"
     fi
     if is_running; then
         uptime="$(process_uptime 2>/dev/null || echo '—')"
-        state_line="${C_GREEN}${ICON_DOT} запущен${C_RESET} (PID $(read_pid), uptime $uptime)"
+        state_line="запущен (PID $(read_pid), uptime $uptime)"
     else
-        state_line="${C_DIM}${ICON_RING} остановлен${C_RESET}"
+        state_line="остановлен"
     fi
-    active_name="—"
-    if [[ -n "$active" ]]; then
-        active_name="$(jq -r --arg id "$active" '.servers[]|select(.id==$id)|.name' "$STATE_FILE" 2>/dev/null | head -n1)"
-        [[ -n "$active_name" ]] || active_name="—"
-    fi
-    w="$(ui_width)"
-    ui_box_top "xraybox $VERSION" "$w"
-    ui_box_row "Xray: $state_line   $tun" "$w"
-    ui_box_row "Активный: ${C_ACCENT}${active_name}${C_RESET}" "$w"
-    ui_box_row "Серверов: $n   Подписок: $subs" "$w"
-    ui_box_row "Прокси: 127.0.0.1:$mixed   API: 127.0.0.1:$api" "$w"
-    ui_box_row "${C_DIM}↑/↓ выбор · Enter ОК · Esc назад${C_RESET}" "$w"
-    ui_box_bottom "$w"
+    printf 'xraybox %s · Xray: %s · Активный: %s\n' "$VERSION" "$state_line" "$active_name"
+    printf 'Серверов: %s · Подписок: %s · %s · Прокси: 127.0.0.1:%s · API: 127.0.0.1:%s\n' \
+        "$n" "$subs" "$tun" "$mixed" "$api"
 }
 
 tui_pause() {
@@ -306,17 +146,7 @@ tui_choose_server_prompt() {
 
     selection="$(gum filter \
         --header "$header · введите для поиска, Enter — ОК, Esc — назад" \
-        --placeholder "Поиск сервера…" \
-        --prompt "› " \
-        --indicator "${ICON_PLAY} " \
         --height 22 \
-        --indicator.foreground "$THEME_ACCENT" \
-        --header.foreground "$THEME_ACCENT" \
-        --text.foreground "$THEME_TEXT" \
-        --cursor-text.foreground "$THEME_ACCENT" \
-        --match.foreground "$THEME_ACCENT" \
-        --prompt.foreground "$THEME_ACCENT" \
-        --placeholder.foreground "$THEME_DIM" \
         "${labels[@]}")" || return 1
 
     [[ -n "$selection" && "$selection" != "← Назад" ]] || return 1
