@@ -685,15 +685,12 @@ server_tags() {
 server_label() {
     # server_label '<server json>' [index] [active-id]
     local srv="$1" idx="${2:-}" active="${3:-}"
-    local name transport security host port ping_ms ping_str mark=" "
-    name="$(jq -r '.name' <<<"$srv")"
-    transport="$(jq -r '.transport // "tcp"' <<<"$srv")"
-    security="$(jq -r '.security // "none"' <<<"$srv")"
-    host="$(jq -r '.host' <<<"$srv")"
-    port="$(jq -r '.port' <<<"$srv")"
-    ping_ms="$(jq -r '.ping // empty' <<<"$srv")"
+    local name transport security host port ping_ms id_str mark=" "
+    IFS=$'\x1f' read -r name transport security host port ping_ms id_str < <(
+        jq -r '[.name, (.transport // "tcp"), (.security // "none"), .host, .port, (.ping // ""), .id] | join("\u001f")' <<<"$srv"
+    )
 
-    if [[ -n "$active" && "$(jq -r '.id' <<<"$srv")" == "$active" ]]; then
+    if [[ -n "$active" && "$id_str" == "$active" ]]; then
         mark="●"
     fi
 
@@ -818,14 +815,11 @@ list_servers() {
         "$(ui_pad_right "ТРАНСПОРТ" "$trw")" "АДРЕС" "${C_RESET}"
     while IFS=$'\t' read -r i srv; do
         [[ -n "$srv" ]] || continue
-        local name transport security host port ping mark pingstr trcol trstr addr
-        name="$(jq -r '.name' <<<"$srv")"
-        transport="$(jq -r '.transport // "tcp"' <<<"$srv")"
-        security="$(jq -r '.security // "none"' <<<"$srv")"
-        host="$(jq -r '.host' <<<"$srv")"
-        port="$(jq -r '.port' <<<"$srv")"
-        ping="$(jq -r '.ping // empty' <<<"$srv")"
-        if [[ -n "$active" && "$(jq -r '.id' <<<"$srv")" == "$active" ]]; then
+        local name transport security host port ping id_str mark pingstr trcol trstr addr
+        IFS=$'\x1f' read -r name transport security host port ping id_str < <(
+            jq -r '[.name, (.transport // "tcp"), (.security // "none"), .host, .port, (.ping // ""), .id] | join("\u001f")' <<<"$srv"
+        )
+        if [[ -n "$active" && "$id_str" == "$active" ]]; then
             mark="${C_ACCENT}${ICON_PLAY}${C_RESET}"
         else
             mark=" "
